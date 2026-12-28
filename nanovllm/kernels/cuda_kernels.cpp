@@ -63,6 +63,26 @@ extern "C" const char* load_kernels(
     }
 }
 
+// block_size 是线程块边长，output_tile 是它覆盖的输出边长。V3 分别为 16 和 32。
+extern "C" const char* launch_gemm(
+    CUfunction fn, const float* A, const float* B, float* C, int M, int N, int K,
+    unsigned block_size, unsigned output_tile, CUstream stream
+) {
+    const unsigned grid_x = (N + output_tile - 1) / output_tile;
+    const unsigned grid_y = (M + output_tile - 1) / output_tile;
+    void* args[] = {&A, &B, &C, &M, &N, &K};
+    return driver_error(cuLaunchKernel(fn, grid_x, grid_y, 1, block_size, block_size, 1,
+                                       0, stream, args, nullptr));
+}
+
+// 每个 Block 处理一行，线程数与 linear_int8.cu 中的 THREADS 一致。
+extern "C" const char* launch_quantize_activation(
+    CUfunction fn, const void* x, signed char* q, float* scales, int rows, int hidden_size, CUstream stream
+) {
+    void* args[] = {&x, &q, &scales, &hidden_size};
+    return driver_error(cuLaunchKernel(fn, rows, 1, 1, 256, 1, 1, 0, stream, args, nullptr));
+}
+
 // CPU 已按目标下标去重。每个线程只写入一个 Split 的映射。
 extern "C" const char* launch_split_scatter(
     CUfunction fn, void* table, const void* updates, int count, CUstream stream
