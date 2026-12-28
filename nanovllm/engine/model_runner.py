@@ -85,6 +85,15 @@ class ModelRunner:
         #self.model = Qwen3ForCausalLM(hf_config)
         self.model = model_dict[self.model_type](hf_config)
         load_model(self.model, config.model)
+        self.w8a8 = None
+        if config.linear_backend != "auto":
+            from nanovllm.layers.w8a8 import install_w8a8
+            self.w8a8 = install_w8a8(
+                self.model,
+                dispatch=config.linear_backend in ("w8a8_dispatch", "w8a8_v12") and not config.enforce_eager,
+                variant="v12" if config.linear_backend == "w8a8_v12" else "v8",
+                cache_dir=config.w8a8_cache_dir,
+            )
         self.sampler = Sampler()
         self.warmup_model()
         self.allocate_kv_cache()
@@ -111,6 +120,8 @@ class ModelRunner:
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
         torch.cuda.synchronize()
+        if self.w8a8 is not None:
+            self.w8a8.close()
         dist.destroy_process_group()
 
     def loop(self):

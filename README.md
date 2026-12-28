@@ -224,6 +224,12 @@ out = batch.run(q, k_cache, v_cache, k_scale, v_scale, block_table)
 
 单独跳过采样减少了中间分块的计算。保留原有调度顺序时，双请求复测中的 A 仍要等 4 轮。
 
+## 单卡 Qwen3 的 W8A8 投影层
+
+默认保留模型原精度。用 `linear_backend="w8a8"` 启用 INT8 投影，用 `linear_backend="w8a8_dispatch"` 在捕获 Decode 图时按输入形状选择融合内核。未命中的形状使用项目原有的 W8A8 实现。调优命令、性能和限制见[整模型对照实验](experiments/w8a8_dispatch/README.md)。
+
+用 `linear_backend="w8a8_v12"` 可单独试用[共享权重的 INT8 融合内核](experiments/w8a8_dispatch/V12.md)。它只在 32 行 Decode 图中处理 Qwen3-0.6B 的 O 和 Down 两种投影形状，其他情况使用原有 W8A8 实现。
+
 ## 快速复现
 
 以下命令适用于配有 NVIDIA GPU 的 Linux 或 WSL2 环境。使用 Python 3.10–3.12，先安装与 CUDA 匹配的 PyTorch 和 FlashAttention 2。具体版本见[实验环境](docs/experiments.md)。

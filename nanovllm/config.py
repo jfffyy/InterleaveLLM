@@ -25,8 +25,13 @@ class Config:
     # KV Cache 写时复制后端，默认保留 PyTorch 的逐任务复制。
     cow_backend: Literal["torch", "cuda", "cuda_prefix"] = "torch"
     kv_cache_dtype: Literal["auto", "int8"] = "auto"
+    # 只替换 Transformer 的投影层，独立于 KV Cache 精度。
+    linear_backend: Literal["auto", "w8a8", "w8a8_dispatch", "w8a8_v12"] = "auto"
+    w8a8_cache_dir: str | None = None
 
     def __post_init__(self):
+        if self.linear_backend not in ("auto", "w8a8", "w8a8_dispatch", "w8a8_v12"):
+            raise ValueError("linear_backend 必须是 auto、w8a8、w8a8_dispatch 或 w8a8_v12")
         if self.kv_cache_dtype not in ("auto", "int8"):
             raise ValueError("kv_cache_dtype 必须是 auto 或 int8")
         if self.prefix_sharing not in ("off", "defer", "in_batch"):
@@ -37,6 +42,11 @@ class Config:
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
         self.hf_config = AutoConfig.from_pretrained(self.model)
+        if self.linear_backend != "auto" and (
+            self.tensor_parallel_size != 1 or self.hf_config.model_type != "qwen3"
+            or self.hf_config.dtype != torch.bfloat16
+        ):
+            raise ValueError("W8A8 投影层目前只支持单卡 BF16 Qwen3")
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
         if self.kv_cache_dtype == "int8":
             hf = self.hf_config
