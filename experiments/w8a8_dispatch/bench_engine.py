@@ -12,6 +12,7 @@ from time import perf_counter
 MODES = ("w8a8", "w8a8_dispatch")
 BATCHES = (1, 4, 9, 32)
 PROMPT_LEN = 64
+METRICS = ("ttft_ms", "tpot_ms", "output_tok_s", "add_request_ms", "first_step_ms")
 
 
 def save(path, rows):
@@ -31,28 +32,35 @@ class CountGraph:
         self.graph.replay()
 
 
-def trial(llm, prompts, params, replays):
+def trial(llm, prompts, params, replays, *, clock=None):
     import torch
+    if clock is None:
+        clock = perf_counter
+    expected_prefill = sum(map(len, prompts))
     replays.clear()
     torch.cuda.synchronize()
-    start = perf_counter()
+    start = clock()
+    # 输入已分词。统计整批请求的创建和入队时间，单位为毫秒。
     seqs = [llm.add_request(prompt, params) for prompt in prompts]
+    added = clock()
+    # 首轮包含调度、KV 块分配、Prefill、采样和结果回填，中间不插入 CUDA 同步。
     _, prefill, _ = llm.step()
     # step 内的采样把 token ID 传回 CPU，返回时即可供调用方读取。
-    first = perf_counter()
-    if prefill != PROMPT_LEN * len(seqs) or any(s.num_completion_tokens != 1 for s in seqs):
+    first = clock()
+    if prefill != expected_prefill or any(s.num_completion_tokens != 1 for s in seqs):
         raise RuntimeError("基准要求所有请求在同一轮得到首 token")
     while not llm.is_finished():
         llm.step()
     torch.cuda.synchronize()
-    end = perf_counter()
+    end = clock()
     if sum(replays.values()) != params.max_tokens - 1 or len(replays) != 1:
         raise RuntimeError(f"Decode 图回放次数异常 {replays}")
     if any(s.num_completion_tokens != params.max_tokens for s in seqs):
         raise RuntimeError("生成长度不符")
     row = dict(batch=len(seqs), bucket=next(iter(replays)), replays=sum(replays.values()),
                ttft_ms=(first-start)*1000, tpot_ms=(end-first)*1000/(params.max_tokens-1),
-               output_tok_s=len(seqs)*params.max_tokens/(end-start))
+               output_tok_s=len(seqs)*params.max_tokens/(end-start),
+               add_request_ms=(added-start)*1000, first_step_ms=(first-added)*1000)
     return row, [s.completion_token_ids for s in seqs]
 
 
@@ -102,9 +110,9 @@ def run(args):
                 for i, output in enumerate(tokens):
                     answers.append(dict(batch=batch, sample=step-1, request=i,
                                         tokens=" ".join(map(str,output))))
-            print("batch", batch, "graph", row["bucket"], "median TTFT/TPOT/tok_s",
-                  *(round(median(r[k] for r in rows if r["batch"] == batch),3)
-                    for k in ("ttft_ms","tpot_ms","output_tok_s")), flush=True)
+            print("batch", batch, "graph", row["bucket"], "median",
+                  {k: round(median(r[k] for r in rows if r["batch"] == batch), 3)
+                   for k in METRICS}, flush=True)
         save(prefix.with_suffix(".rounds.csv"), rows)
         save(prefix.with_suffix(".tokens.csv"), answers)
     finally:
@@ -140,7 +148,8 @@ def run_paired(llm, args, data, params, replays):
             base = 1000 + (step*32) % 20000
             prompts = [[base+i] + data[:PROMPT_LEN-1] for i in range(batch)]
             reference = None
-            for mode in (modes if step % 2 == 0 else reversed(modes)):
+            order = modes if step % 2 == 0 else reversed(modes)
+            for position, mode in enumerate(order, start=1):
                 runner.graphs, runner.graph_vars, runner.graph_pool = state[mode]
                 row, tokens = trial(llm, prompts, params, replays)
                 if reference is None:
@@ -151,11 +160,11 @@ def run_paired(llm, args, data, params, replays):
                 elif step >= 2:
                     matched += batch
                 if step >= 2:
-                    rows.append(dict(mode=mode,sample=step-1,**row))
+                    rows.append(dict(mode=mode, sample=step-1, position=position, **row))
         for mode in modes:
             subset = [r for r in rows if r["batch"] == batch and r["mode"] == mode]
             line = dict(batch=batch, bucket=subset[0]["bucket"], mode=mode, trials=len(subset))
-            for k in ("ttft_ms","tpot_ms","output_tok_s"):
+            for k in METRICS:
                 line[k] = median(r[k] for r in subset)
             print(line, flush=True)
             summary.append(line)
@@ -186,7 +195,7 @@ def compare(folder):
         for mode in MODES:
             rows = [r for r in all_rows if r["mode"] == mode and int(r["batch"]) == batch]
             result = dict(batch=batch, bucket=rows[0]["bucket"], mode=mode, trials=len(rows))
-            for metric in ("ttft_ms","tpot_ms","output_tok_s"):
+            for metric in METRICS:
                 result[metric] = median(float(r[metric]) for r in rows)
             summary.append(result)
             print(result)

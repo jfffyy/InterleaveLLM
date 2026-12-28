@@ -1,5 +1,7 @@
 # V10 · Qwen3 整模型 W8A8 动态分派
 
+[Day28 的 Prefill CUDA Graph 对照](PREFILL.md) 测量固定长度输入的首 token 延迟，并用 Nsight Systems 区分内核执行时间与启动间隙。
+
 [V12 共享权重与批量加载](V12.md) 给出了 32 行图的可选后端、分块示例和整模型对照。
 
 [V11 分析 32 并发的性能回退](V11.md) 对比了四种投影组合、GPU 内核时间线和不同权重访问方式。
@@ -39,9 +41,13 @@ python -B "$lab/bench_engine.py" --model "$MODEL" --paired --rounds 12 --tokens 
 
 默认输出在 .cache/w8a8_dispatch_engine/。基准固定每条输入 64 个 token，贪心生成 32 个 token，忽略 EOS。第一轮为整批 Prefill，随后 31 次 Decode 图回放。计时从已分词的请求入队开始，到最后一轮 step 完成并同步为止，包含模型前向、调度与采样，排除了加载、预热、分词、文本解码和网络。每组先预热两次。
 
-- TTFT 为整批入队起点到首个 token 传回 CPU 的时间，单位 ms。
+- TTFT 为整批入队起点到首个 token 传回 CPU 的时间，单位 ms。每轮满足 `ttft_ms = add_request_ms + first_step_ms`。
+  - `add_request_ms` 统计整批已分词请求的创建和入队耗时。
+  - `first_step_ms` 统计第一次 `llm.step()` 的墙钟耗时，包含调度、KV 块分配、输入准备、Prefill、采样、回传和结果回填。
 - TPOT 为首个 token 到最后一个 token 的用时除以 31，单位 ms。
-- 输出吞吐量为批内所有输出 token 数除以整批完成时间，单位 token/s。三项分别取各轮中位数。
+- 输出吞吐量为批内所有输出 token 数除以整批完成时间，单位 token/s。汇总表各列分别取中位数，因此两个阶段的中位数之和可能与 TTFT 中位数不同。
+
+在 `--paired` 模式下，按 `batch` 和 `sample` 配对查看 `paired_rounds.csv`。每对使用相同输入，`position` 为 1 或 2，表示该方案在本轮先跑或后跑。推荐使用偶数轮，使两种顺序出现的次数相同。
 
 ## 同进程交替结果
 

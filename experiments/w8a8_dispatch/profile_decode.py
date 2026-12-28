@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import torch
 
-from bench_engine import CountGraph, PROMPT_LEN, save, trial
+from bench_engine import CountGraph, METRICS, PROMPT_LEN, save, trial
 from bench_kv_attention import TEXTS
 from nanovllm import LLM, SamplingParams
 from nanovllm.engine import model_runner
@@ -148,7 +148,7 @@ def experiment(llm, args, routes):
         summary = []
         for name in names:
             line = dict(mode=name)
-            for key in ("tpot_ms","ttft_ms","output_tok_s","graph_us"):
+            for key in (*METRICS, "graph_us"):
                 samples = gpu if key == "graph_us" else rows
                 line[key] = median(s[key] for s in samples if s["mode"] == name)
             print(line,flush=True)
