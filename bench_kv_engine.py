@@ -1,4 +1,4 @@
-"""在独立进程里对照 BF16 图重放、BF16 eager 和 INT8 eager 的实际生成。"""
+"""在独立进程里对照 BF16 和 INT8 的 Eager 与 CUDA Graph 实际生成。"""
 
 import argparse
 import atexit
@@ -10,7 +10,7 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-MODES = ("bf16_eager", "int8", "bf16_graph")
+MODES = ("bf16_eager", "int8", "bf16_graph", "int8_graph")
 CASES = {"one": [128], "four": [512] * 4, "mixed": [128, 512, 1024, 2048]}
 QUESTIONS = (
     "请用一句话解释什么是缓存。",
@@ -29,21 +29,22 @@ def save(path, rows):
         writer.writerows(rows)
 
 
-def run(args):
+def run(args, *, linear_backend="auto"):
     import torch
     from bench_kv_attention import TEXTS
     from nanovllm import LLM, SamplingParams
 
     torch.manual_seed(22)
-    llm = LLM(args.model_path, kv_cache_dtype="int8" if args.mode == "int8" else "auto",
-              enforce_eager=args.mode != "bf16_graph", num_kvcache_blocks=args.blocks,
+    int8 = args.mode in ("int8", "int8_graph")
+    llm = LLM(args.model_path, linear_backend=linear_backend, kv_cache_dtype="int8" if int8 else "auto",
+              enforce_eager=not args.mode.endswith("_graph"), num_kvcache_blocks=args.blocks,
               gpu_memory_utilization=args.gpu_memory_utilization, max_num_seqs=8,
               max_num_batched_tokens=2048, max_model_len=2048 + args.tokens,
               decode_first=True, prefix_sharing="in_batch")
     atexit.unregister(llm.exit)
     try:
         runner = llm.model_runner
-        if runner.kv_cache.dtype != (torch.int8 if args.mode == "int8" else torch.bfloat16):
+        if runner.kv_cache.dtype != (torch.int8 if int8 else torch.bfloat16):
             raise ValueError("该对照实验需要 BF16 权重")
         pool_bytes = runner.kv_cache.nbytes + (runner.kv_scales.nbytes if runner.kv_scales is not None else 0)
         print(args.mode, torch.cuda.get_device_name(), torch.__version__, "KV MiB", pool_bytes / 2**20, flush=True)
@@ -60,6 +61,8 @@ def run(args):
                 prompts = [[start_id + i] + tokens[:n-1] for i, n in enumerate(lengths)]
                 if step == 1:
                     torch.cuda.reset_peak_memory_stats()
+                    replays = runner.int8_graph_replays
+                    fallbacks = runner.int8_graph_fallbacks
                 start = perf_counter()
                 outputs = llm.generate(prompts, params, use_tqdm=False)
                 torch.cuda.synchronize()
@@ -73,6 +76,9 @@ def run(args):
             row = dict(mode=args.mode, case=name, blocks=args.blocks, pool_mib=pool_bytes / 2**20,
                        peak_mib=torch.cuda.max_memory_allocated() / 2**20, elapsed_ms=1000 * elapsed,
                        output_tok_s=args.tokens * len(lengths) / elapsed)
+            if args.mode == "int8_graph":
+                row.update(replays=runner.int8_graph_replays - replays,
+                           fallbacks=runner.int8_graph_fallbacks - fallbacks)
             print(row, flush=True)
             rows.append(row)
         save(args.output / f"{args.mode}.csv", rows)
@@ -126,7 +132,7 @@ def main():
     parser.add_argument("--blocks", type=int, default=64)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.75)
     parser.add_argument("--mode", choices=(*MODES, "all"), default="all")
-    parser.add_argument("--output", type=Path, default=Path(".cache/day22"))
+    parser.add_argument("--output", type=Path, default=Path(".cache/kv_engine"))
     args = parser.parse_args()
     if min(args.rounds, args.tokens, args.blocks) < 1 or not 0 < args.gpu_memory_utilization <= 1:
         parser.error("轮数、输出长度和块数必须为正，显存利用率须在 (0, 1] 内")
@@ -149,6 +155,12 @@ def main():
         matches = sum(a["top1"] == b["top1"] for a, b in zip(documents[0], doc, strict=True))
         avg_nll = sum(float(row["nll"]) for row in doc) / len(doc)
         print(mode, f"greedy exact {hits}/{len(rows)}, same-context top1 {matches}/{len(doc)}, mean NLL {avg_nll:.4f}")
+    # 单独对照两条 INT8 路径，区分图重放与量化本身带来的差异。
+    eager, graph = MODES.index("int8"), MODES.index("int8_graph")
+    hits = sum(a["tokens"] == b["tokens"] for a, b in zip(answers[eager], answers[graph], strict=True))
+    matches = sum(a["top1"] == b["top1"] for a, b in zip(documents[eager], documents[graph], strict=True))
+    print("INT8 Graph vs Eager", f"greedy exact {hits}/{len(answers[eager])}, "
+          f"same-context top1 {matches}/{len(documents[eager])}")
 
 
 if __name__ == "__main__":

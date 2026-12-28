@@ -54,7 +54,7 @@ split_kv(
     const bf16* q, const signed char* k, const signed char* v,
     const float* k_scale, const float* v_scale, const int* table, float* workspace,
     int num_pages, int page_size, int length, int split_size, float softmax_scale,
-    const int2* tasks, const int* slot_to_row, const int3* requests, int table_width
+    const int2* tasks, const int* metadata, const int3* requests, int table_width
 ) {
     __shared__ __align__(16) float sk[TILE][STRIDE], sv[TILE][STRIDE];
     const int lane = threadIdx.x % 32;
@@ -63,6 +63,10 @@ split_kv(
     int local_split = blockIdx.y;
     int output_split = local_split;
     if (tasks) {
+        // 同一 Block 的线程一起退出，不能先读可能过期的任务和请求行。
+        if (blockIdx.y >= metadata[0]) return;
+        split_size = metadata[2];
+        const int* slot_to_row = metadata + 3;
         // 任务表允许交换删除。请求槽位稳定，本轮的 Q 和页表则按输入行排列。
         const int2 task = tasks[blockIdx.y];
         const int batch_row = slot_to_row[task.x];
@@ -149,10 +153,14 @@ split_kv(
 
 // 一个 Warp 合并一个 Q 头。每 32 个 Split 广播一轮 alpha，尾轮所有 lane 仍然参与。
 extern "C" __global__ void merge_kv(
-    const float* workspace, void* output, int splits, int fp32_output, const int3* requests
+    const float* workspace, void* output, int split_stride, int fp32_output,
+    const int3* requests, const int* metadata
 ) {
+    if (metadata && blockIdx.y >= metadata[1]) return;
     const int lane = threadIdx.x;
-    const float* rows = workspace + 1LL * blockIdx.x * splits * ROW;
+    // 头间跨度等于 split_kv 的 gridDim.y，只有本行的合并次数随请求变化。
+    const float* rows = workspace + 1LL * blockIdx.x * split_stride * ROW;
+    int splits = split_stride;
     if (requests) {
         const int3 request = requests[blockIdx.y];
         rows += 1LL * request.y * ROW;

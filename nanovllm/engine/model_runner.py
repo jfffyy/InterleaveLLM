@@ -13,7 +13,7 @@ from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
 from nanovllm.engine.scheduler import StepPlan
 from nanovllm.kernels.kv_attention import SPLIT_SIZES
-from nanovllm.kernels.kv_batch import Int8DecodeBatch
+from nanovllm.kernels.kv_batch import METADATA_HEADER, Int8DecodeBatch
 from nanovllm.kernels.kv_copy import CudaBlockCopier
 
 
@@ -23,6 +23,20 @@ def _graph_batch_sizes(max_bs: int) -> list[int]:
     sizes.extend(range(16, max_bs, 16))
     sizes.append(max_bs)
     return sizes
+
+
+def _int8_graph_buckets(max_bs: int, capacity: int) -> dict[int, tuple[int, ...]]:
+    """按请求数预选少量分段容量，避免捕获所有可能的组合。"""
+    if not 1 <= max_bs <= capacity:
+        raise ValueError("每个请求至少需要一个分段")
+    buckets = {}
+    bs = 1
+    while True:
+        sizes = (16, 32, 64, 128) if bs <= 8 else (max(64, bs), max(128, 2 * bs))
+        buckets[bs] = tuple(sorted({min(size, capacity) for size in sizes}))
+        if bs == max_bs:
+            return buckets
+        bs = min(2 * bs, max_bs)
 
 
 def _compact_pages(seqs: list[Sequence], block_size: int) -> tuple[list[list[int]], list[list[int]]]:
@@ -57,6 +71,8 @@ class ModelRunner:
         self.model_type = hf_config.model_type
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
+        self.int8_graph_replays = 0
+        self.int8_graph_fallbacks = 0
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
@@ -161,7 +177,7 @@ class ModelRunner:
             min_split = min(SPLIT_SIZES)
             capacity = min(65535, batch_size * ((config.max_model_len + min_split - 1) // min_split))
             # 每段有两列任务表和三列更新缓冲。每个请求另有三列元数据和一列槽位映射。
-            table_bytes = (capacity * (2 + 3) + batch_size * 4) * torch.int32.itemsize
+            table_bytes = (capacity * (2 + 3) + batch_size * 4 + METADATA_HEADER) * torch.int32.itemsize
             # 一层的分段输出、最大分数与归一化分母，以及 Prefill 的临时 BF16 页。
             workspace_bytes = capacity * q_heads * (head_dim + 2) * torch.float32.itemsize
             budget -= table_bytes + workspace_bytes
@@ -177,7 +193,9 @@ class ModelRunner:
         if not 1 <= config.num_kvcache_blocks <= available:
             raise RuntimeError(f"KV Cache 显存预算不足，可用块数为 {max(available, 0)}")
         if int8:
-            self.int8_batch = Int8DecodeBatch(capacity, kv_heads=num_kv_heads, group_size=q_heads // num_kv_heads)
+            self.int8_batch = Int8DecodeBatch(
+                capacity, max_num_seqs=batch_size, kv_heads=num_kv_heads, group_size=q_heads // num_kv_heads,
+            )
         shape = (2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads)
         self.kv_cache = torch.empty((*shape, head_dim), dtype=dtype)
         self.kv_scales = torch.empty((*shape, 1), dtype=torch.float32) if int8 else None
@@ -315,28 +333,45 @@ class ModelRunner:
         max_top_k = max(top_k_list) if top_k_list and all(k > 0 for k in top_k_list) else None
         return temperatures, top_ks, top_ps, max_top_k
 
+    def _decode_graph(self, bs: int, table_width: int):
+        """选择可容纳本轮请求、页表和分段的预捕获图。未命中时不在请求路径捕获。"""
+        bucket = next((n for n in self.graph_bs if n >= bs), None)
+        if bucket is None or table_width > self.graph_vars["block_tables"].size(1):
+            return None
+        if self.int8_batch is None:
+            return self.graphs.get(bucket)
+        splits = self.int8_batch.num_splits
+        if not splits:
+            raise RuntimeError("请先用 prepare 准备非空批次")
+        size = next((n for n in self.graph_split_buckets[bucket] if n >= splits), None)
+        return self.graphs.get((bucket, size))
+
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool, do_sample: bool = True):
-        if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
+        bs = input_ids.size(0)
+        context = get_context()
+        graph = None
+        if not is_prefill and not self.enforce_eager:
+            graph = self._decode_graph(bs, context.block_tables.size(1))
+            if self.int8_batch is not None and graph is None:
+                self.int8_graph_fallbacks += 1
+        if graph is None:
             hidden_states = self.model(input_ids, positions)
-            if do_sample is False:
-                return None
-            logits = self.model.compute_logits(hidden_states)
-            return logits
         else:
-            bs = input_ids.size(0)
-            context = get_context()
-            graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
             graph_vars = self.graph_vars
             graph_vars["input_ids"][:bs] = input_ids
             graph_vars["positions"][:bs] = positions
             graph_vars["slot_mapping"].fill_(-1)
             graph_vars["slot_mapping"][:bs] = context.slot_mapping
-            graph_vars["context_lens"].zero_()
-            graph_vars["context_lens"][:bs] = context.context_lens
+            if self.int8_batch is None:
+                graph_vars["context_lens"].zero_()
+                graph_vars["context_lens"][:bs] = context.context_lens
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
             graph.replay()
-            return self.model.compute_logits(graph_vars["outputs"][:bs])
+            if self.int8_batch is not None:
+                self.int8_graph_replays += 1
+            hidden_states = graph_vars["outputs"][:bs]
+        return self.model.compute_logits(hidden_states) if do_sample else None
 
     def run(self, seqs: list[Sequence], plan: StepPlan) -> list[SampleResult] | None:
         # 前向计算之前，完成 KV Cache 写时复制
@@ -405,28 +440,45 @@ class ModelRunner:
         config = self.config
         hf_config = config.hf_config
         max_bs = min(self.config.max_num_seqs, 512)
+        if self.int8_batch is not None:
+            max_bs = min(max_bs, config.max_num_batched_tokens)
+            self.graph_split_buckets = _int8_graph_buckets(max_bs, self.int8_batch.capacity)
+            self.graph_bs = list(self.graph_split_buckets)
+            keys = [(bs, size) for bs, sizes in self.graph_split_buckets.items() for size in sizes]
+        else:
+            self.graph_bs = _graph_batch_sizes(max_bs)
+            keys = [(bs, None) for bs in self.graph_bs]
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
         input_ids = torch.zeros(max_bs, dtype=torch.int64)
         positions = torch.zeros(max_bs, dtype=torch.int64)
-        slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
+        # 预热时只有首行写入第 0 页，其他行共享这个位置，避免并发写同一槽位。
+        slot_mapping = torch.full((max_bs,), -1, dtype=torch.int32)
+        slot_mapping[0] = 0
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
-        outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = _graph_batch_sizes(max_bs)
+        outputs = torch.zeros(max_bs, hf_config.hidden_size, dtype=hf_config.dtype)
         self.graphs = {}
         self.graph_pool = None
 
-        for bs in reversed(self.graph_bs):
-            graph = torch.cuda.CUDAGraph()
-            set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
-            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
-            with torch.cuda.graph(graph, self.graph_pool):
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
-            if self.graph_pool is None:
-                self.graph_pool = graph.pool()
-            self.graphs[bs] = graph
-            torch.cuda.synchronize()
+        try:
+            for bs, size in reversed(keys):
+                if self.int8_batch is not None:
+                    # 捕获时只需合法的占位请求。重放前 prepare 会原地写入真实任务。
+                    self.int8_batch.prepare(range(bs), [1] * bs, split_size=1, split_bucket=size)
+                graph = torch.cuda.CUDAGraph()
+                set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs],
+                            block_tables=block_tables[:bs])
+                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
+                with torch.cuda.graph(graph, self.graph_pool):
+                    outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
+                if self.graph_pool is None:
+                    self.graph_pool = graph.pool()
+                self.graphs[bs if size is None else (bs, size)] = graph
+                torch.cuda.synchronize()
+        finally:
             reset_context()
+            if self.int8_batch is not None:
+                self.int8_batch.prepare([], [])
 
         self.graph_vars = dict(
             input_ids=input_ids,

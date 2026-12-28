@@ -78,17 +78,17 @@ extern "C" const char* launch_kv_attention(
     CUfunction split, CUfunction merge, const void* q, const void* k, const void* v,
     const void* k_scale, const void* v_scale, const int* table, float* workspace, void* output,
     int num_pages, int page_size, int kv_heads, int group, int length, int split_size,
-    float scale, int fp32_output, const void* tasks, const int* slot_to_row,
+    float scale, int fp32_output, const void* tasks, const int* metadata,
     const void* requests, int table_width, int batch_size, int splits, CUstream stream
 ) {
-    // 单请求的三个映射指针为空。多请求的 splits 是各行向上取整后的段数之和。
+    // 单请求的三个映射指针为空。多请求的 Grid 使用桶容量，有效范围从 metadata 读取。
     void* first[] = {&q, &k, &v, &k_scale, &v_scale, &table, &workspace,
                      &num_pages, &page_size, &length, &split_size, &scale,
-                     &tasks, &slot_to_row, &requests, &table_width};
+                     &tasks, &metadata, &requests, &table_width};
     auto status = cuLaunchKernel(split, kv_heads, splits, 1, 32 * group, 1, 1,
                                  0, stream, first, nullptr);
     if (status != CUDA_SUCCESS) return driver_error(status);
-    void* second[] = {&workspace, &output, &splits, &fp32_output, &requests};
+    void* second[] = {&workspace, &output, &splits, &fp32_output, &requests, &metadata};
     return driver_error(cuLaunchKernel(merge, kv_heads * group, batch_size, 1, 32, 1, 1,
                                        0, stream, second, nullptr));
 }

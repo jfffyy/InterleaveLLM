@@ -172,10 +172,8 @@ def main():
     parser.add_argument("--decode-first", action="store_true", help="优先调度 Decode，用剩余预算执行 Prefill")
     parser.add_argument("--cuda-graph", action="store_true", help="为纯 Decode 批次启用 CUDA Graph")
     parser.add_argument("--kv-cache-dtype", choices=("auto", "int8"), default="auto",
-                        help="auto 沿用模型精度，int8 使用量化缓存并启用 eager")
+                        help="auto 沿用模型精度，int8 使用量化缓存")
     args = parser.parse_args()
-    if args.cuda_graph and args.kv_cache_dtype == "int8":
-        print("当前 INT8 使用动态分段，本次将使用 eager 执行。")
 
     # A、B、C 分别为短、长、短请求。不同的首 token 避免意外命中前缀缓存。
     arrivals = [0, 0, 0] if args.simultaneous else [0, 10, 20]
@@ -192,14 +190,20 @@ def main():
         gpu_memory_utilization=0.5,
         decode_first=args.decode_first,
         kv_cache_dtype=args.kv_cache_dtype,
-        enforce_eager=not args.cuda_graph or args.kv_cache_dtype == "int8",
+        enforce_eager=not args.cuda_graph,
     )
     llm = LLM(args.model_path, **config)
     run_requests(llm, make_prompts(8000), params, arrivals)  # 预热，排除首次编译的主要开销
+    runner = llm.model_runner
+    replays, fallbacks = runner.int8_graph_replays, runner.int8_graph_fallbacks
     prompts = make_prompts(1000)
     report = run_requests(llm, prompts, params, arrivals)
     report["model"] = args.model_path
     report["config"] = config
+    if args.cuda_graph and args.kv_cache_dtype == "int8":
+        report["int8_graph"] = dict(replays=runner.int8_graph_replays - replays,
+                                    fallbacks=runner.int8_graph_fallbacks - fallbacks)
+        print("INT8 纯 Decode", report["int8_graph"])
 
     print("请求  输入  输出  到达(ms)  入队(ms)  TTFT(ms)  TPOT(ms)   E2E(ms)  ITL数")
     for name, row, prompt in zip("ABC", report["requests"], prompts, strict=True):

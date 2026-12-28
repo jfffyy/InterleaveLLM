@@ -11,7 +11,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nanovllm.config import Config
-from nanovllm.engine.model_runner import ModelRunner, _compact_pages
+from nanovllm.engine.model_runner import ModelRunner, _compact_pages, _int8_graph_buckets
 from nanovllm.engine.scheduler import StepItem, StepPlan
 from nanovllm.engine.sequence import Sequence
 from nanovllm.kernels.kv_cache_int8 import store_int8_kv, unpack_int8_pages
@@ -52,7 +52,8 @@ class EngineConfigTest(unittest.TestCase):
     def test_opt_in_and_unsupported_models(self):
         self.assertFalse(config().enforce_eager)
         self.assertEqual(config().kv_cache_dtype, "auto")
-        self.assertTrue(config(kv_cache_dtype="int8").enforce_eager)
+        self.assertFalse(config(kv_cache_dtype="int8").enforce_eager)
+        self.assertTrue(config(kv_cache_dtype="int8", enforce_eager=True).enforce_eager)
         with self.assertRaisesRegex(ValueError, "kv_cache_dtype"):
             config(kv_cache_dtype="float8")
         for hf in ({"dtype": torch.float16}, {"head_dim": 64}, {"num_attention_heads": 3}):
@@ -65,13 +66,22 @@ class EngineConfigTest(unittest.TestCase):
         self.assertEqual(pages, [[7, 256], [1, 3], [3, 16]])
         self.assertEqual(tables, [[0, 1], [0, -1], [2, -1]])
 
+    def test_graph_buckets_respect_nonstandard_limits(self):
+        for limit, capacity in ((1, 1), (3, 9), (11, 39), (65, 257), (512, 65535)):
+            buckets = _int8_graph_buckets(limit, capacity)
+            self.assertEqual(list(buckets), sorted(buckets))
+            self.assertEqual(max(buckets), limit)
+            for bs, sizes in buckets.items():
+                self.assertEqual(list(sizes), sorted(set(sizes)))
+                self.assertTrue(bs <= min(sizes) <= max(sizes) <= capacity)
+
     def test_auto_pool_reserves_scales_workspace_and_temporary_pages(self):
         r = ModelRunner.__new__(ModelRunner)
         r.world_size, r.block_size = 1, 256
         r.model = torch.nn.Module()
         r.config = config(kv_cache_dtype="int8", gpu_memory_utilization=1.0, max_model_len=256)
         # 4 条请求，每条 16 段。让预算刚好比 3 个块少 1 字节。
-        tables = (64 * 5 + 4 * 4) * 4
+        tables = (64 * 5 + 4 * 4 + 3) * 4
         workspace = 64 * 4 * 130 * 4
         per_block = 2 * 256 * 2 * (128 + 4 + 128 * 2)
         budget = tables + workspace + 3 * per_block - 1
@@ -89,7 +99,7 @@ class EngineConfigTest(unittest.TestCase):
             r.config.num_kvcache_blocks = 3
             with self.assertRaisesRegex(RuntimeError, "可用块数为 2"):
                 r.allocate_kv_cache()
-            factory.assert_called_once_with(64, kv_heads=2, group_size=2)
+            factory.assert_called_once_with(64, max_num_seqs=4, kv_heads=2, group_size=2)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "需要 NVIDIA GPU")
@@ -213,6 +223,47 @@ class Int8EngineTest(unittest.TestCase):
         ) as prepare:
             r.run(seqs, plan)
             prepare.assert_called_once_with([s.seq_id for s in seqs], [1, 1])
+
+    def test_runner_replays_padded_bucket_and_falls_back_on_overflow(self):
+        r = runner()
+        r.config.hf_config.hidden_size = 4 * 128
+        r.enforce_eager = False
+        r.int8_graph_replays = r.int8_graph_fallbacks = 0
+        attention = r.model
+        data = self.rand(8, 8, 128)
+
+        class TinyModel(torch.nn.Module):
+            def forward(self, ids, positions):
+                q, k, v = data[ids].split([4, 2, 2], dim=1)
+                return attention(q, k, v).flatten(1)
+
+            def compute_logits(self, hidden):
+                return hidden.clone()
+
+        r.model = TinyModel()
+        r.kv_cache.zero_()
+        r.kv_scales.fill_(1)
+        with torch.device("cuda"):
+            r.capture_cudagraph()
+        self.assertEqual(r.int8_batch.num_splits, 0)
+        self.assertFalse(get_context().is_prefill)
+        graphs = dict(r.graphs)
+        # 3 条请求向上取 4 行。129 段超出单请求最大的 128 段桶，下一轮重新命中。
+        for ids, length, size in (([1, 2, 3, 4], 7, 4), ([2, 4, 1], 8, 2),
+                                  ([4], 129, 1), ([4], 130, 32)):
+            seqs = [seq(length - 1, 1, [i]) for i in ids]
+            for s, token in zip(seqs, ids):
+                s.last_token = token
+            r.int8_batch.prepare(ids, [length] * len(ids), split_size=size)
+            inputs, pos = r.prepare_decode(seqs)
+            actual = r.run_model(inputs, pos, is_prefill=False)
+            r.enforce_eager = True
+            expected = r.run_model(inputs, pos, is_prefill=False)
+            r.enforce_eager = False
+            torch.testing.assert_close(actual, expected, atol=0.01, rtol=0.01)
+        self.assertEqual(r.int8_graph_replays, 3)
+        self.assertEqual(r.int8_graph_fallbacks, 1)
+        self.assertEqual(graphs, r.graphs)
 
 
 if __name__ == "__main__":

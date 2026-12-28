@@ -8,6 +8,9 @@ from nanovllm.engine.split_task_manager import SplitTaskManager
 from .kv_attention import SPLIT_SIZES, _decode, select_attention_config
 from .split_table import CudaSplitTable
 
+# 与 kv_attention.cu 一致。表头依次为有效段数、有效请求数和本轮段长。
+METADATA_HEADER = 3
+
 
 def _check_limits(capacity: int, kv_heads: int, group_size: int) -> None:
     if type(capacity) is not int or not 1 <= capacity <= 65535:
@@ -75,22 +78,33 @@ class Int8DecodeBatch:
     """按请求 ID 跟踪活跃槽位。prepare 与各层 run 应在同一 CUDA 流上依次执行。"""
 
     def __init__(
-        self, capacity: int, device: str | torch.device = "cuda", *, min_saved_bytes: int = 4096,
-        kv_heads: int = 8, group_size: int = 2,
+        self, capacity: int, device: str | torch.device = "cuda", *, max_num_seqs: int = 512,
+        min_saved_bytes: int = 4096, kv_heads: int = 8, group_size: int = 2,
     ):
         _check_limits(capacity, kv_heads, group_size)
+        if type(max_num_seqs) is not int or max_num_seqs < 1:
+            raise ValueError("max_num_seqs 必须是正整数")
         self._capacity = capacity
+        self._max_num_seqs = max_num_seqs
         self._kv_heads = kv_heads
         self._group_size = group_size
         self._slots: dict[int, int] = {}
         self._manager = SplitTaskManager()
         self._table = CudaSplitTable(self._manager, capacity, device, min_saved_bytes=min_saved_bytes)
+        # 请求元数据和槽位映射各有固定的显存地址，批次大小只影响本轮的有效范围。
+        self._rows = torch.empty((max_num_seqs, 3), device=device, dtype=torch.int32)
+        self._metadata = torch.empty(METADATA_HEADER + max_num_seqs, device=device, dtype=torch.int32)
         self._batch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self._split_size: int | None = None
+        self._split_bucket: int | None = None
+
+    @property
+    def capacity(self) -> int:
+        return self._capacity
 
     @property
     def num_splits(self) -> int:
-        """有效分段总数，也是第一阶段 Grid Y 的大小。"""
+        """本轮有效分段总数，可能小于捕获时的 Grid Y。"""
         return 0 if self._batch is None else self._batch[0].size(0)
 
     @property
@@ -98,18 +112,27 @@ class Int8DecodeBatch:
         """本轮实际段长，空批次为 None。"""
         return self._split_size
 
-    def prepare(self, seq_ids: Sequence[int], seq_lens: Sequence[int], *, split_size: int | None = None) -> None:
-        """按 Q 和块表的行序传入本轮请求。省略段长时自动选择，传 256 可复现原策略。"""
+    def prepare(
+        self, seq_ids: Sequence[int], seq_lens: Sequence[int], *,
+        split_size: int | None = None, split_bucket: int | None = None,
+    ) -> None:
+        """按输入行序更新任务。split_bucket 仅在捕获时指定，固定 Grid 和工作区跨度。"""
         if split_size is not None and (type(split_size) is not int or not 1 <= split_size < 2**31):
             raise ValueError("split_size 必须是正的 int32")
+        if split_bucket is not None and (type(split_bucket) is not int or not 1 <= split_bucket <= self._capacity):
+            raise ValueError("split_bucket 必须为不超过 capacity 的正整数")
         if len(seq_ids) != len(seq_lens):
             raise ValueError("请求编号和长度的数量不一致")
+        if len(seq_ids) > self._max_num_seqs:
+            raise ValueError(f"请求数 {len(seq_ids)} 超过 max_num_seqs={self._max_num_seqs}")
         if not seq_ids:
             for slot in self._slots.values():
                 self._manager.remove_seq(slot)
             self._slots.clear()
             self._batch = None
             self._split_size = None
+            self._split_bucket = None
+            self._metadata[:METADATA_HEADER].zero_()
             return
         live_ids = set(seq_ids)
         if any(type(s) is not int or s < 0 for s in seq_ids) or len(live_ids) != len(seq_ids):
@@ -121,8 +144,11 @@ class Int8DecodeBatch:
         elif any(type(n) is not int or not 1 <= n < 2**31 for n in seq_lens):
             raise ValueError("每个请求的有效长度必须是正的 int32")
         counts = [(n - 1) // split_size + 1 for n in seq_lens]
-        if sum(counts) > self._capacity:
+        total = sum(counts)
+        if total > self._capacity:
             raise ValueError("分段总数超过 capacity")
+        if split_bucket is not None and total > split_bucket:
+            raise ValueError("分段总数超过 split_bucket")
 
         # 外部 ID 可以很大。只为活跃请求保留小整数槽位，换行时不必重写所有 Split。
         self._batch = None
@@ -137,7 +163,7 @@ class Int8DecodeBatch:
             self._manager.update_seq(self._slots[seq_id], length, split_size)
 
         # 例如各行有 [1, 2, 8, 32] 段，工作区起点为 [0, 1, 3, 11]。
-        # 当前行的长度、起点、段数打包为 int3，末尾接槽位到当前行的映射。
+        # 每行按 int3 保存长度、起点和段数。缩批后仍可能有请求占用高编号槽位。
         rows: list[int] = []
         slot_to_row = [-1] * (max(self._slots.values()) + 1)
         first = 0
@@ -146,11 +172,17 @@ class Int8DecodeBatch:
             rows.extend((length, first, count))
             first += count
         tasks = self._table.sync()
-        host = torch.tensor(rows + slot_to_row, device="cpu", dtype=torch.int32, pin_memory=True)
-        data = host.to(tasks.device, non_blocking=True)
-        self._batch = tasks, data[len(rows):], data[:len(rows)].view(-1, 3)
+        # 表头和槽位映射一起上传，避免单独启动内核写入各个标量。
+        host = torch.tensor(rows + [total, len(seq_ids), split_size] + slot_to_row,
+                            device="cpu", dtype=torch.int32, pin_memory=True)
+        active_rows = self._rows[:len(seq_ids)]
+        active_metadata = self._metadata[:METADATA_HEADER + len(slot_to_row)]
+        active_rows.copy_(host[:len(rows)].view(-1, 3), non_blocking=True)
+        active_metadata.copy_(host[len(rows):], non_blocking=True)
+        self._batch = tasks, active_metadata, active_rows
         self._max_len = max(seq_lens)
         self._split_size = split_size
+        self._split_bucket = split_bucket
 
     def run(
         self, q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
@@ -165,4 +197,5 @@ class Int8DecodeBatch:
         if self._batch is None:
             raise RuntimeError("请先用 prepare 准备非空批次")
         return _decode(q, k_cache, v_cache, k_scale, v_scale, block_table, self._max_len,
-                       softmax_scale, self._split_size, tile_size, output_dtype, check_table, self._batch)
+                       softmax_scale, self._split_size, tile_size, output_dtype, check_table,
+                       self._batch, self._split_bucket)

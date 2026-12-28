@@ -75,10 +75,71 @@ class BatchSplitPolicyTest(unittest.TestCase):
         for options in ({"capacity": 65536}, {"kv_heads": 0}, {"group_size": 33}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 select_batch_split_size([1], **options)
+        for limit in (0, -1, True, 1.5):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "max_num_seqs"):
+                Int8DecodeBatch(16, max_num_seqs=limit)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "需要 NVIDIA GPU")
 class Int8DecodeBatchTest(unittest.TestCase):
+    def test_metadata_addresses_survive_shrink_and_slot_reuse(self):
+        batch = Int8DecodeBatch(32, max_num_seqs=4)
+        self.assertEqual(batch._rows.shape, (4, 3))
+        self.assertEqual(batch._metadata.shape, (7,))
+        pointers = batch._metadata.data_ptr(), batch._rows.data_ptr()
+        for ids, lengths, mapping in (
+            ([10, 20, 30, 40], [1, 2, 3, 4], [0, 1, 2, 3]),
+            ([40, 10], [5, 6], [1, -1, -1, 0]),
+            ([50, 10, 40], [7, 8, 9], [1, 0, -1, 2]),
+        ):
+            batch.prepare(ids, lengths, split_size=16)
+            assert batch._batch is not None
+            _, metadata, rows = batch._batch
+            self.assertEqual((metadata.data_ptr(), rows.data_ptr()), pointers)
+            self.assertEqual(metadata.tolist(), [len(ids), len(ids), 16, *mapping])
+            self.assertEqual(rows.tolist(), [[length, i, 1] for i, length in enumerate(lengths)])
+
+    def test_request_limit_rejected_before_changing_batch(self):
+        batch = Int8DecodeBatch(32, max_num_seqs=2)
+        batch.prepare([11, 12], [33, 17], split_size=16)
+        previous = batch._batch
+        with self.assertRaisesRegex(ValueError, "max_num_seqs"):
+            batch.prepare([1, 2, 3], [1, 1, 1])
+        self.assertIs(batch._batch, previous)
+        self.assertEqual(batch.num_splits, 5)
+        for bucket in (0, 4, 33, True):
+            with self.assertRaisesRegex(ValueError, "split_bucket"):
+                batch.prepare([11, 12], [33, 17], split_size=16, split_bucket=bucket)
+            self.assertIs(batch._batch, previous)
+        self.assertEqual(batch._metadata[:3].tolist(), [5, 2, 16])
+
+    def test_graph_updates_lengths_splits_and_batch_without_recapture(self):
+        with torch.cuda.stream(torch.cuda.Stream()):
+            batch = Int8DecodeBatch(64, max_num_seqs=4)
+            args = example([257] * 4)
+            batch.prepare(range(4), [1] * 4, split_size=1, split_bucket=64)
+            batch.run(*args, output_dtype=torch.float32)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = batch.run(*args, check_table=False, output_dtype=torch.float32)
+            for ids, lengths, size in (
+                ([0, 1, 2, 3], [256] * 4, 16),  # 刚好 64 段
+                ([3], [257], 128),               # 只保留高编号槽位，尾部仍有上轮数据
+                ([3, 7], [257, 135], 32),
+                ([7, 2, 3], [1, 2, 255], 64),
+                ([3, 2, 7, 8], [17, 19, 20, 65], 9),
+            ):
+                batch.prepare(ids, lengths, split_size=size)
+                out.fill_(123)
+                graph.replay()
+                expected = reference(*args, lengths, 128 ** -0.5)
+                torch.testing.assert_close(out[:len(ids)], expected, atol=2e-5, rtol=1e-5)
+                self.assertTrue((out[len(ids):] == 123).all())
+            batch.prepare([], [])
+            out.fill_(123)
+            graph.replay()
+            self.assertTrue((out == 123).all())
+
     def test_auto_replans_when_batch_changes(self):
         batch = Int8DecodeBatch(128, kv_heads=2, group_size=2, min_saved_bytes=0)
         self.assertIsNone(batch.split_size)
@@ -191,7 +252,9 @@ class Int8DecodeBatchTest(unittest.TestCase):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 actual = batch.run(*args, check_table=False, output_dtype=torch.float32)
-            for _ in range(2):
+            # 不改变 Grid、段长和输入地址，重放同一张图读取新长度和新槽位映射。
+            for ids, lengths in (([8, 5, 7], [17, 49, 150]), ([5, 7, 8], [17, 50, 150])):
+                batch.prepare(ids, lengths, split_size=16)
                 args[0].neg_()
                 graph.replay()
                 expected = reference(*args, lengths, 128 ** -0.5)

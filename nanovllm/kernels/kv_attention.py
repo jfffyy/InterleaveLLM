@@ -92,8 +92,8 @@ def _load_attention(device: torch.device, large_group: bool, tile_size: int):
         c_void_p, c_void_p,                       # workspace, output
         c_int, c_int, c_int, c_int, c_int, c_int, # 页数、页大小、KV 头数、分组、长度、Split 大小
         c_float, c_int,                           # softmax_scale、是否输出 FP32
-        c_void_p, c_void_p, c_void_p,             # 任务表、槽位到输入行、各行分段信息
-        c_int, c_int, c_int, c_void_p,             # 块表宽度、请求数、总段数、当前流
+        c_void_p, c_void_p, c_void_p,             # 任务表、表头与槽位映射、各行分段信息
+        c_int, c_int, c_int, c_void_p,             # 块表宽度、请求容量、工作区段数、当前流
     ]
     launch.restype = c_char_p
     return launch, kernels
@@ -133,6 +133,7 @@ def _decode(
     seq_len: int, softmax_scale: float, split_size: int | None, tile_size: int | None,
     output_dtype: torch.dtype, check_table: bool,
     batch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    split_bucket: int | None = None,
 ) -> torch.Tensor:
     """两种入口共用参数校验和 CUDA 实现。多请求时 seq_len 表示该批的最大长度。"""
     tensors = (q, k_cache, v_cache, k_scale, v_scale, block_table)
@@ -171,20 +172,23 @@ def _decode(
         )
         splits = (seq_len - 1) // split_size + 1
         batch_size = 1
-        metadata = (None, None, None)
+        batch_ptrs = (None, None, None)
     else:
-        tasks, slot_to_row, requests = batch
-        batch_size, splits = requests.size(0), tasks.size(0)
+        tasks, metadata, requests = batch
+        batch_size = requests.size(0)
+        splits = tasks.size(0) if split_bucket is None else split_bucket
         if q.size(0) != batch_size or block_table.size(0) != batch_size:
             raise ValueError("Q、块表和已准备的请求数不一致")
         if q.device != tasks.device:
             raise ValueError("批次和 Q 必须在同一 CUDA 设备上")
         assert split_size is not None  # prepare 已按此段长构建任务表
         if tile_size is None:
-            tile_size = _tile_for_grid(group, heads * splits, min(seq_len, split_size))
+            # 图内段长可变。按最短自动段长限制 TILE，避免短段仅因填充就改用 32。
+            limit = min(seq_len, split_size) if split_bucket is None else min(SPLIT_SIZES)
+            tile_size = _tile_for_grid(group, heads * splits, limit)
         elif type(tile_size) is not int or tile_size not in TILE_SIZES:
             raise ValueError(f"tile_size 需为 None 或 {TILE_SIZES} 中的整数")
-        metadata = (tasks.data_ptr(), slot_to_row.data_ptr(), requests.data_ptr())
+        batch_ptrs = (tasks.data_ptr(), metadata.data_ptr(), requests.data_ptr())
     if check_table:
         used = block_table[..., :(seq_len - 1) // page_size + 1]
         invalid = (used < 0) | (used >= pages)
@@ -208,7 +212,7 @@ def _decode(
         error = launch(
             *kernels, *(t.data_ptr() for t in tensors), workspace.data_ptr(), output.data_ptr(),
             pages, page_size, heads, group, seq_len, split_size, softmax_scale,
-            int(output_dtype == torch.float32), *metadata, width, batch_size, splits, stream.cuda_stream,
+            int(output_dtype == torch.float32), *batch_ptrs, width, batch_size, splits, stream.cuda_stream,
         )
         if error is not None:
             raise RuntimeError("Split-KV Attention 启动失败\n" + error.decode(errors="replace"))

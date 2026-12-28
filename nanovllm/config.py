@@ -48,5 +48,3 @@ class Config:
                 raise ValueError("INT8 KV Cache 需要每卡完整 KV 头，且每个 KV 头对应 1 到 32 个 Q 头")
             if min(self.max_num_seqs, self.max_num_batched_tokens) > 65535:
                 raise ValueError("INT8 Decode 的并发数超过 Grid Y 上限")
-            # 每轮的任务指针和 Grid 都可能变化，不能重放固定形状的 Decode 图。
-            self.enforce_eager = True
