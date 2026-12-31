@@ -21,7 +21,7 @@ def projection_kernels(model):
 
 
 class Official:
-    def __init__(self, model, *, w8a8=False):
+    def __init__(self, model, *, w8a8=False, async_scheduling=None):
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
         from vllm import SamplingParams, __version__
@@ -40,6 +40,8 @@ class Official:
             expected_kernels = 4 * config["num_hidden_layers"]
         opts = dict(CONFIG, model=model, dtype="bfloat16", seed=26, disable_log_stats=True,
                     generation_config="vllm", skip_tokenizer_init=True, enable_prefix_caching=True)
+        if async_scheduling is not None:
+            opts["async_scheduling"] = async_scheduling
         start = perf_counter()
         self.engine = LLMEngine.from_engine_args(EngineArgs(**opts))
         startup = perf_counter()-start
