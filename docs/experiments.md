@@ -62,7 +62,7 @@ PY
 <a id="sampling"></a>
 ## 2. 哪些预测会被丢弃
 
-单请求实验用贪心采样，每次只生成 1 个 token。优化前的开发提交 `a665110` 已支持贪心采样。两个版本使用同一份 [测试脚本](https://github.com/jfffyy/nano-vllm-mixed-workloads/blob/593501ada60eb72e59fc3b1d7d0596a4e39059d5/tests/test_chunked_prefill.py)，在预热后注册 hook。
+单请求实验用贪心采样，每次只生成 1 个 token。优化前的开发提交 `a665110` 已支持贪心采样。两个版本使用同一份 [测试脚本](https://github.com/jfffyy/InterleaveLLM/blob/593501ada60eb72e59fc3b1d7d0596a4e39059d5/tests/test_chunked_prefill.py)，在预热后注册 hook。
 
 ```bash
 (
@@ -92,7 +92,7 @@ PY
 <a id="online"></a>
 ## 3. 在同一张卡上回放长短请求
 
-[`1a9444b`](https://github.com/jfffyy/nano-vllm-mixed-workloads/commit/1a9444bb22dddcb6ff8641f903f57118a7d1e2a4) 引入了逐请求的执行计划和回放脚本。下图展示一轮执行中如何决定采样。
+[`1a9444b`](https://github.com/jfffyy/InterleaveLLM/commit/1a9444bb22dddcb6ff8641f903f57118a7d1e2a4) 引入了逐请求的执行计划和回放脚本。下图展示一轮执行中如何决定采样。
 
 ```mermaid
 flowchart LR

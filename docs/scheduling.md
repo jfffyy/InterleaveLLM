@@ -37,7 +37,7 @@
 
 在 RTX 5070 Ti 上用 Qwen3-0.6B 做单请求对照，输入 2,048 个 token，每轮预算 512，贪心生成 1 个 token。
 
-| 每个请求的统计 | [优化前 `a665110`](https://github.com/jfffyy/nano-vllm-mixed-workloads/commit/a665110c1b9e23890d2d68646aecb8ea8717c5dc) | [优化后 `593501a`](https://github.com/jfffyy/nano-vllm-mixed-workloads/commit/593501ada60eb72e59fc3b1d7d0596a4e39059d5) |
+| 每个请求的统计 | [优化前 `a665110`](https://github.com/jfffyy/InterleaveLLM/commit/a665110c1b9e23890d2d68646aecb8ea8717c5dc) | [优化后 `593501a`](https://github.com/jfffyy/InterleaveLLM/commit/593501ada60eb72e59fc3b1d7d0596a4e39059d5) |
 |---|---:|---:|
 | Transformer 前向次数 | 4 | 4 |
 | LM Head 调用次数 | 4 | 1 |

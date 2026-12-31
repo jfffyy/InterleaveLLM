@@ -2,7 +2,7 @@
 
 RTX 5070 Ti 上，W8A8 优化提高了两个模型的综合吞吐。与官方 vLLM 的 INT8 Triton 路径相比，本项目在混合负载下更快，定时到达时的相邻输出间隔 P95 更长。BF16 在 1.7B 上与官方接近，4B 落后约 12%。
 
-[项目首页](../../README.md) · [逐轮记录](cross_model_rounds.csv) · [基准脚本](bench_vllm.py) · [权重转换](export_w8a8.py)
+[项目首页](../../README.md) · [逐轮记录](cross_model_rounds.csv) · [ShareGPT 对话回放](SHAREGPT.md) · [4B BF16 性能分析](BF16_PROFILE.md) · [基准脚本](bench_vllm.py) · [权重转换](export_w8a8.py)
 
 ## 预热后综合吞吐（输出 token/s）
 
@@ -150,7 +150,7 @@ done
 
 ### 重建优化前对照
 
-实测时前后两份引擎仅有 `cuda_kernels.cpp`、`linear_int8.cu` 和 `linear_int8.py` 不同。下面在临时目录还原这三个文件，其他模块保留 [51bb06b](https://github.com/jfffyy/nano-vllm-mixed-workloads/commit/51bb06b9120f422b49b5f86dfcd064834a3b3021) 的调度和图管理逻辑。先执行上面的命令，再在同一个 Bash 会话运行。需要本地 Git 历史包含这两次提交。
+实测时前后两份引擎仅有 `cuda_kernels.cpp`、`linear_int8.cu` 和 `linear_int8.py` 不同。下面在临时目录还原这三个文件，其他模块保留 [51bb06b](https://github.com/jfffyy/InterleaveLLM/commit/51bb06b9120f422b49b5f86dfcd064834a3b3021) 的调度和图管理逻辑。先执行上面的命令，再在同一个 Bash 会话运行。需要本地 Git 历史包含这两次提交。
 
 ```bash
 before=$(mktemp -d)
