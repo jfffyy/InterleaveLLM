@@ -1,5 +1,6 @@
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
+from time import monotonic
 
 from nanovllm.config import Config
 from nanovllm.engine.block_manager import AllocationStatus, BlockManager, PendingPrefixes
@@ -73,12 +74,40 @@ class Scheduler:
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.max_skips = 3
+        self.policy = getattr(config, "scheduling_policy", "static")
+        self.stats = Counter()
+        self._last_action = ""
+        if self.policy != "static":
+            self.burst_threshold = config.prefill_burst_threshold
+            self.ttft_target = config.ttft_target_ms / 1000
+            self.itl_target = config.itl_target_ms / 1000
 
     def is_finished(self):
         return not self.waiting and not self.running
 
     def add(self, seq: Sequence):
+        if self.policy == "latency":
+            seq.enqueued_at = monotonic()
         self.waiting.append(seq)
+
+    def _decide(self) -> str:
+        """积压时插入一轮 Prefill，延迟模式还会给已超时的 Decode 单独一轮。"""
+        if not self.running or not self.waiting:
+            return "mixed"
+        can_burst = (len(self.running) <= self.max_num_seqs
+                     and self._last_action not in ("burst", "ttft"))
+        if self.policy == "latency":
+            now = monotonic()
+            # Decode 执行后排到队尾，队首是最久没有得到输出的请求。
+            if self._last_action != "itl" and now - self.running[0].last_token_at >= self.itl_target:
+                return "itl"
+            head = self.waiting[0]
+            since = head.last_token_at if head.num_completion_tokens else head.enqueued_at
+            if can_burst and now - since >= self.ttft_target:
+                return "ttft"
+        if can_burst and len(self.waiting) >= self.burst_threshold:
+            return "burst"
+        return "mixed"
 
     def _build_plan(self, seqs: list[Sequence],copy_tasks: list[tuple[int, int, int]]) -> StepPlan:
         """根据本轮选中的请求生成调度计划。"""
@@ -115,13 +144,35 @@ class Scheduler:
         if self.max_num_batched_tokens < 1 or self.max_num_seqs < 1:
             raise ValueError("Token 预算和最大并发数必须大于 0")
         copy_tasks: list[tuple[int, int, int]] = []
-        if decode_first:
-            scheduled_seqs,copy_tasks = self._schedule_decode(protect_prefill=True)
+        action = self._decide() if self.policy != "static" else ""
+        if action in ("burst", "ttft"):
+            # 本轮只接纳输入，给暂缓的 Decode 保留下一次追加所需的 KV 块。
+            reserved = 0
+            if self.enable_kv_reservation:
+                reserved = sum(len(s) % self.block_size == 1 or self.block_manager.needs_cow(s)
+                               for s in self.running)
+            scheduled_seqs = self._schedule_prefill(
+                self.max_num_batched_tokens, self.max_num_seqs, reserved_blocks=reserved,
+            )
+            if not scheduled_seqs:
+                action = "blocked"
+                scheduled_seqs, copy_tasks = self._schedule_decode()
+                if not scheduled_seqs:
+                    # 最后一条 Decode 可能也被抢占。重新检查释放后的 KV，
+                    # 允许越过暂时放不下的队首，继续已有物理页的分块输入。
+                    scheduled_seqs = self._schedule_prefill(
+                        self.max_num_batched_tokens, self.max_num_seqs,
+                        allow_partial_after_first=True, skip_blocked=True,
+                    )
+        elif decode_first or action:
+            scheduled_seqs, copy_tasks = self._schedule_decode(protect_prefill=action != "itl")
             num_decode = len(scheduled_seqs)
             token_budget = self.max_num_batched_tokens - num_decode
             seq_budget = self.max_num_seqs - num_decode
             # 本轮 Decode 已按需分配块。只有准备接纳 Prefill 时才需要考虑下一轮。
-            if self.waiting and token_budget > 0 and seq_budget > 0:
+            if action == "itl" and scheduled_seqs:
+                self.waiting[0].num_skipped += 1
+            elif self.waiting and token_budget > 0 and seq_budget > 0:
                 reserved_blocks = 0
                 if self.enable_kv_reservation:
                     reserved_blocks = sum(
@@ -156,7 +207,11 @@ class Scheduler:
                 f"本轮无法调度，可用 KV 块 {len(self.block_manager.free_block_ids)}/{total}，"
                 f"Token 预算 {self.max_num_batched_tokens}，并发上限 {self.max_num_seqs}"
             )
-        return scheduled_seqs, self._build_plan(scheduled_seqs,copy_tasks)
+        plan = self._build_plan(scheduled_seqs, copy_tasks)
+        if action:
+            self._last_action = action
+            self.stats[action] += 1
+        return scheduled_seqs, plan
 
     def _schedule_prefill(
         self,
@@ -255,7 +310,10 @@ class Scheduler:
                 if copy_task is not None:
                     copy_tasks.append(copy_task)
                 scheduled_seqs.append(seq)
-        self.running.extendleft(reversed(scheduled_seqs))
+        if self.policy == "latency":
+            self.running.extend(scheduled_seqs)
+        else:
+            self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, copy_tasks
 
     def preempt(self, seq: Sequence):
@@ -285,6 +343,7 @@ class Scheduler:
     ) -> list[Sequence]:
         """返回本轮结束的全部请求，包括首个 token 就结束的子请求。"""
         finished = []
+        completed_at = monotonic() if self.policy == "latency" else 0.0
         for seq, sample, item in zip(seqs, token_ids, plan.items, strict=True):
             assert seq.seq_id == item.seq_id
             assert seq.num_cached_tokens == item.start
@@ -295,6 +354,8 @@ class Scheduler:
             if not item.needs_sample:
                 continue
             assert sample is not None
+            if self.policy == "latency":
+                seq.last_token_at = completed_at
             if isinstance(sample, int):
                 self._append_sample(seq, sample, finished)
                 continue
@@ -304,6 +365,8 @@ class Scheduler:
             branches = [seq]
             for _ in range(len(sample) - 1):
                 child = seq.new_branch()
+                child.enqueued_at = seq.enqueued_at
+                child.last_token_at = seq.last_token_at
                 self.block_manager.fork(seq, child)
                 child.status = SequenceStatus.RUNNING
                 self.running.append(child)

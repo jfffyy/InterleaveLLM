@@ -3,6 +3,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, call, patch
 
+from nanovllm.engine import graph_cache
 from experiments.w8a8_dispatch import lazy_prefill as lazy
 from nanovllm.engine.scheduler import StepItem, StepPlan
 
@@ -20,7 +21,7 @@ class TestLazyPrefill(unittest.TestCase):
         self.runner.config.model = "/mock/model"
         self.forward = self.runner.run_model
         self.runner.run.side_effect = lambda seqs, step: self.runner.run_model("ids", "pos", True)
-        factory = patch.object(lazy, "DynamicHeadGraph", side_effect=lambda *args: Mock())
+        factory = patch.object(graph_cache, "DynamicHeadGraph", side_effect=lambda *args: Mock())
         self.capture = factory.start()
         self.addCleanup(factory.stop)
 

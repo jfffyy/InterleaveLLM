@@ -12,9 +12,9 @@ from experiments.w8a8_dispatch.bench_engine import save
 from nanovllm import LLM, SamplingParams
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
-from nanovllm.utils.context import get_context, reset_context, set_context
+from nanovllm.engine.graph_kernels import DynamicHeadGraph, MAX_LEN
 
-BATCH, TOKENS, MAX_LEN = 4, 1024, 512
+BATCH, TOKENS = 4, 1024
 EVEN = (256, 256, 256, 256)
 UNEVEN = (100, 200, 300, 424)
 PROMPTS = (100, 200, 300, 800)
@@ -25,75 +25,6 @@ CASES = (
     (UNEVEN, (180, 200, 700, 424), [299, 1023]),
     (EVEN, (400, 400, 400, 400), []),
 )
-
-
-class DynamicHeadGraph:
-    """在串行引擎准备本轮输入之前捕获。预热不写 KV，重放时再填真实槽位。"""
-
-    @torch.inference_mode()
-    def __init__(self, runner, batch=BATCH, tokens=TOKENS):
-        if not 1 <= batch <= tokens <= batch * MAX_LEN:
-            raise ValueError("每条输入的长度必须在 1 到 MAX_LEN 之间")
-        if tokens > runner.kv_cache.size(2) * runner.block_size:
-            raise ValueError("捕获所需的 KV 槽位不足")
-        self.original = runner.run_model
-        self.model = runner.model
-        self.replays = 0
-        self.graph = torch.cuda.CUDAGraph()
-        # 桶大小不一定能整除请求数。用整数分界点确保最后一个位置正好是 tokens。
-        boundaries = [i * tokens // batch for i in range(batch + 1)]
-        self.ids = torch.zeros(tokens, device="cuda", dtype=torch.long)
-        # 其他请求可能正在使用任意物理页。-1 保留图内的写入内核，但跳过所有预热写入。
-        self.slots = torch.full((tokens,), -1, device="cuda", dtype=torch.int32)
-        self.cu_q = torch.tensor(boundaries, device="cuda", dtype=torch.int32)
-        self.cu_k = self.cu_q.clone()
-        self.pos = torch.cat([torch.arange(b - a, device="cuda")
-                              for a, b in zip(boundaries, boundaries[1:])])
-
-        # FlashAttention 的上限固定，实际分界点在每次重放前写入 cu_q、cu_k。
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        set_context(True, self.cu_q, self.cu_k, MAX_LEN, MAX_LEN, self.slots)
-        try:
-            with torch.cuda.stream(stream):
-                for _ in range(3):
-                    self.model(self.ids, self.pos)
-                stream.synchronize()
-                with torch.cuda.graph(self.graph, stream=stream):
-                    self.hidden = self.model(self.ids, self.pos)
-                stream.synchronize()
-        finally:
-            reset_context()
-
-    @torch.inference_mode()
-    def __call__(self, input_ids, positions, is_prefill, do_sample=True, *, last_len=None):
-        ctx = get_context()
-        n = input_ids.numel()
-        padding = self.ids.numel() - n
-        inputs = ((self.ids[:n], input_ids), (self.pos[:n], positions), (self.slots[:n], ctx.slot_mapping))
-        boundaries = ((self.cu_q, ctx.cu_seqlens_q), (self.cu_k, ctx.cu_seqlens_k))
-        if (not is_prefill or not ctx.is_prefill or ctx.block_tables is not None
-                or ctx.int8_pages is not None or ctx.max_seqlen_q != ctx.max_seqlen_k
-                or not 0 < ctx.max_seqlen_q <= MAX_LEN
-                or n == 0 or padding < 0
-                or (padding and (last_len is None or not 0 < last_len <= MAX_LEN - padding))
-                or any(src is None or dst.shape != src.shape or dst.dtype != src.dtype
-                       or dst.device != src.device for dst, src in inputs + boundaries)):
-            return self.original(input_ids, positions, is_prefill, do_sample)
-
-        for dst, src in inputs:
-            dst.copy_(src)
-        if padding:
-            self.ids[n:].zero_()
-            self.pos[n:].zero_()
-            self.slots[n:].fill_(-1)
-        # 仅更新内部边界。末尾一直是捕获时的桶大小，原始 Context 保留真实边界。
-        for dst, src in boundaries:
-            dst[:-1].copy_(src[:-1])
-        self.graph.replay()
-        self.replays += 1
-        # 即使没人采样也要执行上面的 KV 写入。LM Head 读取本轮 ctx.sample_token_indices。
-        return self.model.compute_logits(self.hidden) if do_sample else None
 
 
 def make_batch(scheduler, counts, totals, seed):

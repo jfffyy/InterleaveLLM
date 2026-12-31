@@ -13,6 +13,7 @@ import torch
 
 from bench_kv_attention import TEXTS
 from bench_online import run_requests, summarize
+from nanovllm.engine import graph_cache
 from experiments.w8a8_dispatch import lazy_prefill as lazy
 from experiments.w8a8_dispatch.bench_engine import save
 from experiments.w8a8_dispatch.budget_prefill import BATCHES, TRACE
@@ -76,7 +77,7 @@ def metrics(reports):
 
 def observed_graph(stats):
     """只追踪标量。已经被 LRU 淘汰的图也要计入捕获次数和实际重放次数。"""
-    class ObservedGraph(lazy.DynamicHeadGraph):
+    class ObservedGraph(graph_cache.DynamicHeadGraph):
         def __init__(self, *args):
             start = perf_counter()
             super().__init__(*args)
@@ -105,7 +106,7 @@ def run_mode(llm, mode, batches, scenarios):
     stats = route.stats if adaptive else Counter()
     results = {}
     router = patch.object(runner, "run", route) if route is not None else nullcontext()
-    observer = nullcontext() if adaptive else patch.object(lazy, "DynamicHeadGraph", observed_graph(stats))
+    observer = nullcontext() if adaptive else patch.object(graph_cache, "DynamicHeadGraph", observed_graph(stats))
     with router, observer:
         if scenarios == ("hot",):
             # 先跑一轮 C、B 让两个桶常驻。预热也为 Eager 执行，排除在计时外。

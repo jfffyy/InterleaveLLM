@@ -36,10 +36,29 @@ class LLMEngine:
         atexit.register(self.exit)
 
     def exit(self):
+        if not hasattr(self, "model_runner"):
+            return
+        atexit.unregister(self.exit)
         self.model_runner.call("exit")
         del self.model_runner
         for p in self.ps:
             p.join()
+
+    @property
+    def scheduler_stats(self) -> dict:
+        """本次调度器中各种决策的次数，固定调度下为空。"""
+        return dict(self.scheduler.stats)
+
+    @property
+    def graph_stats(self) -> dict:
+        """Prefill 和混合图的统计快照，关闭时返回空字典。"""
+        manager = self.model_runner.graph_manager
+        return manager.snapshot() if manager is not None else {}
+
+    def save_graph_history(self):
+        """显式保存当前形状统计，正常退出时也会自动保存。"""
+        manager = self.model_runner.graph_manager
+        return manager.save() if manager is not None else None
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams) -> Sequence:
         if isinstance(prompt, str):

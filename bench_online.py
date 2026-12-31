@@ -71,11 +71,13 @@ def summarize(requests):
     }
 
 
-def run_requests(llm, prompts, sampling_params, arrival_ms=None):
+def run_requests(llm, prompts, sampling_params, arrival_ms=None, *, after_tokens=None):
     """默认所有请求同时到达。可按输入顺序分别指定采样参数和计划到达时间。"""
     if not llm.is_finished():
         raise ValueError("请在引擎空闲时开始测试")
     n = len(prompts)
+    if after_tokens is not None and arrival_ms is not None:
+        raise ValueError("按生成进度和按时间到达不能同时使用")
     if arrival_ms is None:
         arrival_ms = [0] * n
     if not isinstance(sampling_params, (list, tuple)):
@@ -86,6 +88,11 @@ def run_requests(llm, prompts, sampling_params, arrival_ms=None):
         raise ValueError("到达时间必须是非负有限值")
     if any(not prompt for prompt in prompts) or any(p.max_tokens < 1 for p in sampling_params):
         raise ValueError("输入不能为空，max_tokens 至少为 1")
+    if after_tokens is not None and (len(after_tokens) != n or after_tokens[0] != 0
+                                     or any(type(x) is not int or x < 0 or x >= sampling_params[0].max_tokens
+                                            for x in after_tokens)
+                                     or any(a > b for a, b in zip(after_tokens, after_tokens[1:]))):
+        raise ValueError("进度门槛应从 0 递增，且小于首请求的输出长度")
 
     # request_id 是输入下标，与预热消耗的 seq_id 无关。结果仍按输入顺序返回。
     requests = [
@@ -107,6 +114,13 @@ def run_requests(llm, prompts, sampling_params, arrival_ms=None):
         # 引擎忙时，计划到达和实际入队可能不同。TTFT 从计划到达时刻开始计算。
         while next_request < n and arrival_ms[order[next_request]] <= now_ms():
             i = order[next_request]
+            if after_tokens is not None and after_tokens[i]:
+                times = requests[0]["token_times"]
+                if len(times) < after_tokens[i]:
+                    if 0 not in active:
+                        raise RuntimeError("首请求提前结束，无法达到下一个进度门槛")
+                    break
+                requests[i]["arrival_ms"] = times[after_tokens[i] - 1]
             llm.add_request(prompts[i], sampling_params[i])
             requests[i]["enqueued_ms"] = now_ms()
             seq = scheduler.waiting[-1]
@@ -170,6 +184,12 @@ def main():
     parser.add_argument("--simultaneous", action="store_true", help="让全部请求在 0 ms 到达")
     parser.add_argument("--output", type=Path, help="保存每步记录、各请求时间戳和统计结果到 JSON")
     parser.add_argument("--decode-first", action="store_true", help="优先调度 Decode，用剩余预算执行 Prefill")
+    parser.add_argument("--scheduling-policy", choices=("static", "adaptive", "latency"), default="static")
+    parser.add_argument("--prefill-burst-threshold", type=int, default=8)
+    parser.add_argument("--ttft-target-ms", type=float, default=120)
+    parser.add_argument("--itl-target-ms", type=float, default=40)
+    parser.add_argument("--graph-policy", choices=("off", "adaptive", "frequency", "benefit"), default="off")
+    parser.add_argument("--mixed-graph-bucket-size", type=int, default=1)
     parser.add_argument("--cuda-graph", action="store_true", help="为纯 Decode 批次启用 CUDA Graph")
     parser.add_argument("--kv-cache-dtype", choices=("auto", "int8"), default="auto",
                         help="auto 沿用模型精度，int8 使用量化缓存")
@@ -188,18 +208,33 @@ def main():
         max_num_batched_tokens=512,
         max_num_seqs=8,
         gpu_memory_utilization=0.5,
-        decode_first=args.decode_first,
+        decode_first=args.decode_first or args.scheduling_policy != "static",
+        scheduling_policy=args.scheduling_policy,
+        prefill_burst_threshold=args.prefill_burst_threshold,
+        ttft_target_ms=args.ttft_target_ms,
+        itl_target_ms=args.itl_target_ms,
+        graph_policy=args.graph_policy,
+        mixed_graph_bucket_size=args.mixed_graph_bucket_size,
         kv_cache_dtype=args.kv_cache_dtype,
-        enforce_eager=not args.cuda_graph,
+        enforce_eager=not args.cuda_graph and args.graph_policy == "off",
     )
     llm = LLM(args.model_path, **config)
     run_requests(llm, make_prompts(8000), params, arrivals)  # 预热，排除首次编译的主要开销
     runner = llm.model_runner
     replays, fallbacks = runner.int8_graph_replays, runner.int8_graph_fallbacks
+    prior_schedule, prior_graphs = llm.scheduler_stats, llm.graph_stats
     prompts = make_prompts(1000)
     report = run_requests(llm, prompts, params, arrivals)
     report["model"] = args.model_path
     report["config"] = config
+    if llm.scheduler_stats:
+        report["scheduler"] = {k: v - prior_schedule.get(k, 0) for k, v in llm.scheduler_stats.items()}
+        print("调度决策", report["scheduler"])
+    if llm.graph_stats:
+        stats = llm.graph_stats
+        report["graphs"] = {k: stats.get(k, 0) - prior_graphs.get(k, 0)
+                            for k in ("captures", "pure_replays", "mixed_replays", "padded_replays", "padding_tokens")}
+        print("图重放", report["graphs"])
     if args.cuda_graph and args.kv_cache_dtype == "int8":
         report["int8_graph"] = dict(replays=runner.int8_graph_replays - replays,
                                     fallbacks=runner.int8_graph_fallbacks - fallbacks)

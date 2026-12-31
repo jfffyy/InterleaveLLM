@@ -98,7 +98,7 @@ class TestOnlinePrefill(unittest.TestCase):
                     self.replays += 1
 
         stats = Counter()
-        with patch.object(bench.lazy, "DynamicHeadGraph", Fake):
+        with patch.object(bench.graph_cache, "DynamicHeadGraph", Fake):
             cls = bench.observed_graph(stats)
         graph = cls()
         graph(False)

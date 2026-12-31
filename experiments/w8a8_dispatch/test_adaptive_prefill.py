@@ -5,7 +5,9 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from experiments.w8a8_dispatch import adaptive_prefill as adaptive, mixed_graph
+from experiments.w8a8_dispatch import adaptive_prefill as adaptive
+from nanovllm.engine import graph_kernels as mixed_graph
+from nanovllm.engine import graph_cache
 from experiments.w8a8_dispatch import lazy_prefill as lazy
 from experiments.w8a8_dispatch.adaptive_prefill import AdaptivePrefill, BreakEven, Shape, mixed_shape
 from nanovllm.engine.scheduler import StepItem, StepPlan
@@ -90,7 +92,7 @@ class TestMixedRoute(unittest.TestCase):
         mixed = StepPlan((StepItem(0, 63, 1, True, True), StepItem(1, 7, 1, True, True),
                           StepItem(2, 0, 254, False, False)))
         with patch.object(lazy, "profile", return_value={}), patch.object(lazy, "load", return_value={}), \
-             patch.object(adaptive, "MixedGraph", Graph), patch.object(lazy, "DynamicHeadGraph", Graph), \
+             patch.object(adaptive, "MixedGraph", Graph), patch.object(graph_cache, "DynamicHeadGraph", Graph), \
              patch.object(adaptive, "perf_counter", side_effect=range(100)), \
              patch.object(lazy.torch.cuda, "current_stream"):
             route = AdaptivePrefill(runner, memory_budget_mib=None, max_graphs=2)

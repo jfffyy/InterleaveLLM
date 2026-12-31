@@ -4,7 +4,8 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from experiments.w8a8_dispatch import profile_dynamic_head as bench
+from nanovllm.engine import graph_kernels as bench
+from experiments.w8a8_dispatch.profile_dynamic_head import UNEVEN
 from nanovllm.utils.context import Context
 
 
@@ -16,7 +17,7 @@ class TestDynamicHead(unittest.TestCase):
         route.graph, route.model, route.original = Mock(), Mock(), Mock()
         route.hidden, route.replays = object(), 0
         self.ids = torch.arange(1024)
-        self.pos = torch.cat([torch.arange(n) for n in bench.UNEVEN])
+        self.pos = torch.cat([torch.arange(n) for n in UNEVEN])
         slots = torch.arange(1024, dtype=torch.int32)
         cu = torch.tensor([0, 100, 300, 600, 1024], dtype=torch.int32)
         self.ctx = Context(True, cu, cu.clone(), 424, 424, slots)

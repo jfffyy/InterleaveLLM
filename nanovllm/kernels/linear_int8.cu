@@ -68,7 +68,7 @@ __device__ __forceinline__ void quantize_row(
     }
 }
 
-// 导出固定名称，NVRTC 在同一模块内生成四种每线程容量。
+// 最后一档覆盖 Qwen3-4B 的 down_proj 输入宽度 9728。
 #define DEFINE_QUANTIZE(N) \
     extern "C" __global__ void quantize_##N( \
         const Input* x, signed char* q, float* scales, int hidden_size \
@@ -78,3 +78,14 @@ DEFINE_QUANTIZE(4)
 DEFINE_QUANTIZE(8)
 DEFINE_QUANTIZE(16)
 DEFINE_QUANTIZE(32)
+DEFINE_QUANTIZE(40)
+
+// 逐行读取 INT32 累加结果，只写一次最终精度的输出。保持两次 FP32 乘法顺序。
+extern "C" __global__ void dequantize_rows(
+    const int* acc, const float* scale_x, const float* scale_w, Input* out, int cols
+) {
+    const int col = blockIdx.y * THREADS + threadIdx.x;
+    if (col >= cols) return;
+    const long long offset = 1LL * blockIdx.x * cols + col;
+    out[offset] = Input(float(acc[offset]) * scale_x[blockIdx.x] * scale_w[col]);
+}

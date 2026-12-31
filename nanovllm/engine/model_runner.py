@@ -1,4 +1,5 @@
 import pickle
+import warnings
 import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
@@ -64,6 +65,7 @@ def _compact_pages(seqs: list[Sequence], block_size: int) -> tuple[list[list[int
 class ModelRunner:
     # 预热期间还没有分配缓存。
     int8_batch: Int8DecodeBatch | None = None
+    graph_manager = None
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
         self.config = config
@@ -101,6 +103,9 @@ class ModelRunner:
             self.capture_cudagraph()
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
+        if config.graph_policy != "off":
+            from nanovllm.engine.graph_manager import GraphManager
+            self.graph_manager = GraphManager(self)
 
         if self.world_size > 1:
             if rank == 0:
@@ -112,6 +117,13 @@ class ModelRunner:
                 self.loop()
 
     def exit(self):
+        if self.graph_manager is not None:
+            torch.cuda.synchronize()
+            try:
+                self.graph_manager.save()
+            except (OSError, ValueError) as exc:
+                warnings.warn(f"未保存图历史：{exc}")
+            self.graph_manager = None
         if self.world_size > 1:
             self.shm.close()
             dist.barrier()
@@ -181,6 +193,9 @@ class ModelRunner:
         head_bytes = head_dim * dtype.itemsize + (4 if int8 else 0)
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_bytes
         budget = int(total * config.gpu_memory_utilization - used - peak + current)
+        if getattr(config, "graph_policy", "off") != "off":
+            # 为按需建图预留目标预算及 10% 的 LRU 缓冲。
+            budget -= config.graph_budget_mib * (1 << 20) * 11 // 10
         scratch_per_block = 0
         if int8:
             q_heads = hf_config.num_attention_heads // self.world_size
@@ -398,6 +413,8 @@ class ModelRunner:
         # 获取需要采样的请求及对应位置
         seq_indices, token_indices = plan.get_sample_indices()
         do_sample = bool(seq_indices)
+        if is_prefill and self.graph_manager is not None:
+            return self.graph_manager.run(self, seqs, plan, do_sample, seq_indices, token_indices)
 
         return self._run(
             seqs, is_prefill, do_sample,
@@ -412,6 +429,8 @@ class ModelRunner:
         do_sample: bool,
         seq_indices: list[int] | None = None,
         token_indices: list[int] | None = None,
+        *,
+        forward=None,
     ) -> list[SampleResult] | None:
         try:
             if is_prefill:
@@ -419,7 +438,8 @@ class ModelRunner:
             else:
                 input_ids, positions = self.prepare_decode(seqs)
 
-            logits = self.run_model(input_ids, positions, is_prefill, do_sample)
+            model_forward = self.run_model if forward is None else forward
+            logits = model_forward(input_ids, positions, is_prefill, do_sample)
             if not do_sample:
                 return [None] * len(seqs)
             if self.rank != 0:

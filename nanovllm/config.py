@@ -1,3 +1,4 @@
+import math
 import os
 from dataclasses import dataclass
 from typing import Literal
@@ -28,8 +29,47 @@ class Config:
     # 只替换 Transformer 的投影层，独立于 KV Cache 精度。
     linear_backend: Literal["auto", "w8a8", "w8a8_dispatch", "w8a8_v12"] = "auto"
     w8a8_cache_dir: str | None = None
+    # 纯 Decode 图仍由 enforce_eager 控制。以下开关用于纯 Prefill 和混合批次。
+    graph_policy: Literal["off", "adaptive", "frequency", "benefit"] = "off"
+    graph_history_dir: str = ".cache/nanovllm/graphs"
+    graph_budget_mib: int = 300
+    graph_mixed: bool = True
+    # static 保留原有 decode_first 语义。两个动态策略都以混合调度为基础。
+    scheduling_policy: Literal["static", "adaptive", "latency"] = "static"
+    prefill_burst_threshold: int = 8
+    ttft_target_ms: float = 120.0
+    itl_target_ms: float = 40.0
+    mixed_graph_bucket_size: int = 1  # 1 表示精确匹配
 
     def __post_init__(self):
+        if self.scheduling_policy not in ("static", "adaptive", "latency"):
+            raise ValueError("未知的 scheduling_policy")
+        if self.scheduling_policy != "static":
+            self.decode_first = True
+        if type(self.prefill_burst_threshold) is not int or self.prefill_burst_threshold < 1:
+            raise ValueError("prefill_burst_threshold 必须是正整数")
+        for target in (self.ttft_target_ms, self.itl_target_ms):
+            if type(target) not in (int, float) or not 0 < target < math.inf:
+                raise ValueError("ttft_target_ms 和 itl_target_ms 必须为正的有限毫秒数")
+        if (type(self.mixed_graph_bucket_size) is not int
+                or not 1 <= self.mixed_graph_bucket_size <= self.kvcache_block_size):
+            raise ValueError("混合图桶宽必须是 1 到 KV 块大小之间的整数")
+        if self.mixed_graph_bucket_size > 1 and (
+            self.graph_policy == "off" or not self.graph_mixed or not self.decode_first
+        ):
+            raise ValueError("混合图分桶需要启用混合调度和混合 CUDA Graph")
+        if self.graph_policy not in ("off", "adaptive", "frequency", "benefit"):
+            raise ValueError("未知的 graph_policy")
+        if type(self.graph_budget_mib) is not int or self.graph_budget_mib < 1:
+            raise ValueError("graph_budget_mib 必须是正整数")
+        if type(self.graph_mixed) is not bool:
+            raise ValueError("graph_mixed 必须是布尔值")
+        if self.graph_policy != "off" and (
+            self.enforce_eager or self.tensor_parallel_size != 1 or self.kv_cache_dtype != "auto"
+            or self.linear_backend not in ("auto", "w8a8") or not self.graph_history_dir
+            or not isinstance(self.graph_history_dir, (str, os.PathLike))
+        ):
+            raise ValueError("Prefill 图需要单卡、非 Eager、默认 KV、auto 或 w8a8 投影及有效历史目录")
         if self.linear_backend not in ("auto", "w8a8", "w8a8_dispatch", "w8a8_v12"):
             raise ValueError("linear_backend 必须是 auto、w8a8、w8a8_dispatch 或 w8a8_v12")
         if self.kv_cache_dtype not in ("auto", "int8"):
@@ -42,6 +82,10 @@ class Config:
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
         self.hf_config = AutoConfig.from_pretrained(self.model)
+        if self.graph_policy != "off" and (
+            self.hf_config.model_type != "qwen3" or self.hf_config.dtype != torch.bfloat16
+        ):
+            raise ValueError("Prefill 图目前仅支持 BF16 Qwen3")
         if self.linear_backend != "auto" and (
             self.tensor_parallel_size != 1 or self.hf_config.model_type != "qwen3"
             or self.hf_config.dtype != torch.bfloat16

@@ -41,6 +41,9 @@ class Sequence:
         self.ignore_eos = sampling_params.ignore_eos
         self.n = sampling_params.n
         self.num_skipped = 0  # 因 KV 不足或队首遇到 Decode 占满预算而被跳过的次数
+        # 仅首卡的延迟调度器读写，抢占重算保留时间，不需要发到其他 rank。
+        self.enqueued_at = 0.0
+        self.last_token_at = 0.0
 
     def __len__(self):
         return self.num_tokens

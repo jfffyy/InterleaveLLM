@@ -79,7 +79,8 @@ class CudaActivationTest(unittest.TestCase):
     def test_buckets_and_tail(self):
         rng = torch.Generator().manual_seed(17)
         for dtype in (torch.float16, torch.bfloat16, torch.float32):
-            for width in (1, 255, 256, 257, 1023, 1024, 1025, 2048, 2049, 3072, 3073, 4096, 4097, 8192):
+            for width in (1, 255, 256, 257, 1023, 1024, 1025, 2048, 2049, 3072, 3073,
+                          4096, 4097, 8192, 8193, 9728, 10240):
                 with self.subTest(dtype=dtype, width=width):
                     x = torch.randn(5, width, generator=rng).to(device="cuda", dtype=dtype)
                     x[0].zero_()
@@ -114,7 +115,7 @@ class CudaActivationTest(unittest.TestCase):
         self.check_quantization(x)
 
     def test_reference_fallback(self):
-        for x in (torch.empty(0, 1024, device="cuda"), torch.randn(2, 8193, device="cuda"),
+        for x in (torch.empty(0, 1024, device="cuda"), torch.randn(2, 10241, device="cuda"),
                   torch.randn(512, 4, device="cuda").T, torch.randn(2, 8, dtype=torch.float64, device="cuda")):
             self.check_quantization(x)
 
@@ -168,6 +169,42 @@ class LinearInt8Test(unittest.TestCase):
             linear_int8(x, q_weight, scale_w, torch.ones(2, 1))
         with self.assertRaises(TypeError):
             linear_int8(x, q_weight.float(), scale_w)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "需要 NVIDIA GPU")
+    def test_fused_dequantization_matches_reference(self):
+        rng = torch.Generator(device="cuda").manual_seed(61)
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for m, k, n in [(1, 64, 264), (19, 32, 257), (19, 24, 272), (32, 9728, 256)]:
+                with self.subTest(dtype=dtype, shape=(m, k, n)):
+                    x = torch.randn(m, k, device="cuda", generator=rng, dtype=dtype)
+                    w = torch.randn(n, k, device="cuda", generator=rng, dtype=dtype)
+                    w[-1].zero_()
+                    a, sx = quantize_weight(x)
+                    b, sw = quantize_weight(w)
+                    # CPU 上用 INT32 计算点积，独立验证小批量补行和补列裁剪。
+                    acc = a.cpu().int() @ b.cpu().int().T
+                    expected = (acc.cuda().float() * sx * sw.T).to(dtype)
+                    torch.testing.assert_close(linear_int8(x, b, sw), expected, atol=0, rtol=0)
+                    strided = sw.expand(-1, 2).contiguous()[:, :1]
+                    torch.testing.assert_close(linear_int8(x, b, strided), expected, atol=0, rtol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "需要 NVIDIA GPU")
+    def test_wide_cuda_graph_replay(self):
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            x = torch.randn(32, 9728, dtype=torch.bfloat16, device="cuda")
+            w, sw = quantize_weight(torch.randn(512, 9728, device="cuda"))
+            linear_int8(x, w, sw)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                out = linear_int8(x, w, sw)
+            for peak in (-10., 0.):
+                x[-1, -1] = peak
+                x[0].zero_()
+                graph.replay()
+                a, sx = quantize_weight(x)
+                ref = (torch._int_mm(a, w.T).float() * sx * sw.T).to(x.dtype)
+                torch.testing.assert_close(out, ref, atol=0, rtol=0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "需要 NVIDIA GPU")
     def test_cuda_decode_and_prefill(self):

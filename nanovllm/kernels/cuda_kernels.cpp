@@ -83,6 +83,15 @@ extern "C" const char* launch_quantize_activation(
     return driver_error(cuLaunchKernel(fn, rows, 1, 1, 256, 1, 1, 0, stream, args, nullptr));
 }
 
+extern "C" const char* launch_dequantize_rows(
+    CUfunction fn, const int* acc, const float* sx, const float* sw, void* out,
+    int rows, int cols, CUstream stream
+) {
+    void* args[] = {&acc, &sx, &sw, &out, &cols};
+    return driver_error(cuLaunchKernel(fn, rows, (cols + 255) / 256, 1, 256, 1, 1,
+                                       0, stream, args, nullptr));
+}
+
 // CPU 已按目标下标去重。每个线程只写入一个 Split 的映射。
 extern "C" const char* launch_split_scatter(
     CUfunction fn, void* table, const void* updates, int count, CUstream stream

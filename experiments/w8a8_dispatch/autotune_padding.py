@@ -79,7 +79,7 @@ def profile(model, rounds):
     lab = Path(__file__).resolve().parent
     project = lab.parents[1] / "nanovllm"
     files = {name: lab / name for name in ("autotune_padding.py", "profile_dynamic_head.py", "profile_padding.py")}
-    for name in ("engine/model_runner.py", "engine/scheduler.py", "engine/llm_engine.py",
+    for name in ("engine/model_runner.py", "engine/scheduler.py", "engine/llm_engine.py", "engine/graph_kernels.py",
                  "layers/attention.py", "layers/embed_head.py", "layers/w8a8.py", "models/qwen3.py"):
         files[name] = project / name
     cpu = next((s.split(":", 1)[1].strip() for s in Path("/proc/cpuinfo").read_text().splitlines()

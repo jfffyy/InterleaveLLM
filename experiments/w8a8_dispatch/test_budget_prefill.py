@@ -5,6 +5,7 @@ from math import ceil
 from unittest.mock import Mock, patch
 from weakref import ref
 
+from nanovllm.engine import graph_cache
 from experiments.w8a8_dispatch import lazy_prefill as lazy
 from experiments.w8a8_dispatch.lazy_prefill import MIB, PrefillGraphCache
 from experiments.w8a8_dispatch.test_lazy_prefill import plan
@@ -29,10 +30,10 @@ class TestBudgetPrefill(unittest.TestCase):
         self.runner = Mock()
         self.runner.run.side_effect = lambda *args: self.runner.run_model("ids", "pos", True)
         self.runner.run_model.return_value = "eager"
-        self.build = stack.enter_context(patch.object(lazy, "DynamicHeadGraph",
+        self.build = stack.enter_context(patch.object(graph_cache, "DynamicHeadGraph",
             side_effect=lambda runner, batch, size: FakeGraph(self.sizes[batch, size])))
         # 用普通函数，避免 Mock 的调用记录意外持有被测对象。
-        stack.enter_context(patch.object(lazy, "graph_pool_bytes", lambda g: g.nbytes))
+        stack.enter_context(patch.object(graph_cache, "graph_pool_bytes", lambda g: g.nbytes))
         cuda = lazy.torch.cuda
         self.stream = stack.enter_context(patch.object(cuda, "current_stream"))
         self.empty = stack.enter_context(patch.object(cuda, "empty_cache"))
