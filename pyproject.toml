@@ -9,7 +9,7 @@ authors = [{ name = "Xingkai Yu" }]
 license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
-description = "Single-GPU LLM inference for mixed-length workloads, based on nano-vLLM"
+description = "Single-GPU nano-vLLM extension with mixed prefill/decode scheduling, CUDA Graph reuse, KV cache sharing and W8A8 inference"
 requires-python = ">=3.10,<3.13"
 dependencies = [
     "torch>=2.4.0",
@@ -21,6 +21,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/jfffyy/nano-vllm-mixed-workloads"
+Benchmarks = "https://github.com/jfffyy/nano-vllm-mixed-workloads/blob/main/experiments/w8a8_dispatch/CROSS_MODEL.md"
 Upstream = "https://github.com/GeeeekExplorer/nano-vllm"
 
 [tool.setuptools.packages.find]

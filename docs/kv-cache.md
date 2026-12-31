@@ -1,0 +1,187 @@
+# KV Cache 管理与 INT8 注意力
+
+[返回首页](../README.md) · [混合调度](scheduling.md) · [实验复现](experiments.md)
+
+以下命令在仓库根目录执行。先按首页配置环境，用 `MODEL` 指向本地 Qwen3-0.6B 目录。这里的 INT8 指 KV 缓存，投影层量化另见 [W8A8 实验](../experiments/w8a8_dispatch/CROSS_MODEL.md)。
+
+## 为即将跨块的 Decode 预留 KV 空间
+
+在混合调度下可设置 `enable_kv_reservation=True`，默认关闭。调度器在接纳新请求前，为下一步需要新块的 Decode 留出空间。能在本轮生成最后一个 token 的请求可以临时使用这些块。
+
+[三块池对照](experiments.md#reservation)中，预留让 B 避免了一次抢占，也让它多等了两步。开启 CUDA Graph 时输出吞吐量上升，Eager 下则下降。两种模式中 B 的首 token 延迟都增加了。
+
+## 在一次 Prefill 中共享公共前缀
+
+多条请求同时到达时，默认的 `prefix_sharing="defer"` 会让后续请求等首条请求写完公共前缀。设置 `LLM(model_path, prefix_sharing="in_batch")` 后，同一批内只由一条请求写入公共块，其他请求通过块表读取它们，只计算各自的后缀。`"off"` 关闭本轮新前缀的共享，三种模式都能复用之前已写完的 KV。
+
+[8 条请求的对照实验](experiments.md#prefix-sharing)中，分轮和同批复用都只需计算 3,840 个输入 token。同批复用将首条请求前两个输出的间隔从 42.07 ms 缩短到 5.18 ms，但它等到首个输出的时间从 35.66 ms 增加到 68.63 ms。
+
+## 一次 Prefill 生成多个候选回答
+
+`SamplingParams(n=3, temperature=0.8)` 为每条输入生成三个回答，默认 `n=1`。也可以在 [example.py](../example.py) 中用 `python example.py --model-path "$MODEL" --n 3` 体验。调用 `llm.generate(prompts, sampling_params)` 时，结果按输入顺序平铺，每条结果仍包含 `text` 和 `token_ids`。两条输入都设为 3 时，前三条结果属于第一条输入，后三条属于第二条。
+
+首轮采样复用同一行 logits。原请求保留第一个候选，另外两个分支共享它的 KV。后续写入时，只复制共享尾块中已经写入的部分，完整块继续共享。遇到 EOS 的分支可以单独结束。采样允许重复，`temperature=0` 时各分支采用贪心选择。
+
+写时复制默认使用 `cow_backend="torch"`，逐个任务调用 PyTorch 的 `.copy_()`。另有两种 CUDA 后端，每轮有复制任务时只启动一次复制内核。两者都支持连续的 FP16、BF16 和带 scale 的 INT8 缓存，首次使用需要 C++ 编译器、CUDA 头文件和 NVRTC。
+
+| `cow_backend` | 如何分配 CUDA 线程块 |
+|---|---|
+| `cuda` | 用最长任务确定每个任务的线程块数，Z 轴选择任务。短任务中越界的线程直接返回。 |
+| `cuda_prefix` | CPU 分别计算每个任务的线程块数并求前缀和。每个线程块由线程 0 二分查找任务编号，全块通过共享内存读取结果。 |
+
+例如每个线程块能复制 2 个 token 时，长度为 `[3, 5, 4]` 的任务需要 `[2, 3, 2]` 个线程块。前缀和为 `[0, 2, 5, 7]`，前三项和任务一起上传，最后一项决定 Grid X 的大小。这样每层的 K、V 各用 7 个线程块，原方案各用 9 个。前缀和版本增加了任务打包、二分查找和块内同步的开销，实际延迟取决于任务分布。
+
+CUDA 复制器在初始化时选择复制宽度。对于 FP16 和 BF16，当缓存首地址按 16 字节对齐，且每个 token 的 KV 头数与头维度的乘积能被 8 整除时，每个线程用 `uint4` 复制 16 字节。其他情况每个线程复制 2 字节。可在同一模型上切换后端对比输出。
+
+```bash
+python example.py --model-path "$MODEL" --n 3 --temperature 0 --cow-backend torch
+python example.py --model-path "$MODEL" --n 3 --temperature 0 --cow-backend cuda
+python example.py --model-path "$MODEL" --n 3 --temperature 0 --cow-backend cuda_prefix
+```
+
+运行 `python tests/test_cuda_kv_copy.py` 检查逐位一致性。用 `python bench_kv_copy.py --rounds 36 --output .cache/kv_copy.csv` 对照六种任务分布。脚本采用 Qwen3-0.6B 的 KV 形状，无需模型权重。计时覆盖单批复制的 CPU 准备、上传、GPU 执行和等待完成，不含编译、预热或模型前向。
+
+## 在推理引擎中使用 INT8 KV Cache
+
+默认 `kv_cache_dtype="auto"` 沿用模型精度。用 `LLM(model_path, kv_cache_dtype="int8")` 可以只量化 KV 缓存，权重与 Q 保持 BF16。当前要求 `head_dim=128`，每个 KV 头对应 1 到 32 个 Q 头，每张卡分得完整的 KV 头。已在单卡验证。首次使用需要 Triton、C++ 编译器、CUDA 头文件和 NVRTC。
+
+```bash
+python example.py --model-path "$MODEL" --kv-cache-dtype int8 --no-enforce-eager --n 2 --cow-backend cuda_prefix
+python bench_online.py --model-path "$MODEL" --kv-cache-dtype int8 --decode-first --cuda-graph
+python bench_kv_engine.py --model-path "$MODEL" --rounds 5 --blocks 64 --output .cache/kv_engine
+python -m unittest discover -s tests
+```
+
+1. 每层先用 [Triton 内核](../nanovllm/kernels/kv_cache_int8.py) 将本轮的 K 和 V 量化，分别写入物理页和 scale 池。没有历史缓存的 Prefill 直接使用当前 BF16 输入做注意力计算。
+2. 分块 Prefill、命中前缀和混合调度需要历史 KV。[执行器](../nanovllm/engine/model_runner.py) 对本轮涉及的物理页去重并重映射块表。每层临时还原有效位置，交给 FlashAttention 计算。所有层共享页号映射。
+3. 纯 Decode 由 [Attention](../nanovllm/layers/attention.py) 直接调用多请求 INT8 Split-KV，每轮只准备一次分段任务表。默认在启动时捕获常用的 CUDA Graph，超出桶容量的批次回退 Eager。设置 `enforce_eager=True` 可关闭捕获。
+4. 多候选分支写入共享尾块时，三种 `cow_backend` 都会一起复制 KV 数据和对应的 scale。两个选项可以独立设置。
+
+默认按显存预算自动分配块，INT8 会为分段表、工作区和一层临时 BF16 页留出空间。显式指定正整数 `num_kvcache_blocks` 可以固定两条路径的物理块数，超出预算会报错。自动分配可能把节省的空间用于容纳更多块。
+
+### INT8 Decode 的 CUDA Graph
+
+[ModelRunner](../nanovllm/engine/model_runner.py) 先向上取整选择请求数桶，再在该桶内选择能容纳实际分段数的最小容量。请求数按 1、2、4、8 等倍增，末尾补齐实际并发上限，最多捕获 512 行。小批次预选 16、32、64、128 段，超过 8 行的批次只预选两个容量。所有段数都受任务表容量限制并去重。请求数、分段数或块表宽度超出范围时，本轮使用 Eager，下一轮重新选择。运行中不会临时捕获或淘汰图。
+
+例如 5 条请求共 43 段，选中 (8, 64)。每个 KV 头启动 64 个分段线程块，最后 21 个在读取任务表前返回。每个 Q 头的合并阶段跳过 3 行填充。工作区的头间跨度固定为 64 段，每行只合并自己的有效分段。写入 KV 时将填充槽位设为 -1，输出只取前 5 行。
+
+`bench_kv_engine.py` 的 `--mode int8` 使用 Eager，`--mode int8_graph` 使用图重放。默认依次运行 BF16 和 INT8 的四组对照。INT8 Graph 汇总中的 `replays` 和 `fallbacks` 只统计预热之后的纯 Decode，混合批次单独走 Prefill 路径。
+
+### INT8 图重放实测
+
+Qwen3-0.6B，RTX 5070 Ti，PyTorch 2.8.0+cu128。每种模式在独立进程中运行，固定 64 个 KV 块，每块 256 个位置。每种输入预热 1 轮、计时 5 轮，按中位耗时计算输出 token/s。每条生成 32 个 token。变长输入为 128、512、1024、2048。计时包含 Prefill 和 Decode，排除模型加载、图捕获和输入编码。
+
+| 输入 | BF16 Eager | BF16 Graph | INT8 Eager | INT8 Graph | INT8 Graph / Eager |
+|---|---:|---:|---:|---:|---:|
+| 1 × 128 | 46.16 | 300.33 | 53.25 | 266.02 | 5.00× |
+| 4 × 512 | 178.83 | 935.97 | 201.77 | 956.48 | 4.74× |
+| 4 条变长 | 203.53 | 727.96 | 197.09 | 681.64 | 3.46× |
+
+INT8 Graph 的计时阶段重放 465 次，纯 Decode 回退 0 次。INT8 Eager 与 Graph 的 PyTorch 峰值分别为 2149.6 和 2157.7 MiB，含 scale 的 KV 池均为 924 MiB。另测的 6 条问答中，两个 INT8 模式有 6 条贪心输出的 token ID 序列完全一致。逐步喂入相同原文时，首选 token 一致 192/192。与 BF16 Eager 相比，INT8 Graph 的首选 token 一致 172/192。结果只覆盖这组负载。
+
+### 用 Profiler 拆解长短混合请求
+
+运行 [bench_kv_profile.py](../bench_kv_profile.py) 对比 BF16 Graph 与 INT8 Graph。沿用上面的 4 条变长输入，每种模式预热 2 轮。需要跳过 GPU 时间线时可加 `--no-trace`。
+
+```bash
+python bench_kv_profile.py --rounds 10 --output .cache/day24/profile
+```
+
+每种模式单独保存结果。先看 `timings.csv` 的整批耗时和 INT8 图重放次数，再看 `phases.csv` 的阶段汇总。脚本分三次测量，避免采集器开销干扰吞吐量。
+
+- `timings.csv` 记录正常调用 `generate()` 的耗时。
+- `steps.csv` 单独计时每次 `step()`。汇总表中 `wall_median_ms` 先按轮累加同阶段的步骤，再取中位数。`prepare_host_median_ms` 仅覆盖 INT8 分段任务准备函数，包含发起异步复制的时间，已包含在步骤耗时内。
+- `kernels.csv` 和 `trace.json.gz` 来自另一次生成。每步末尾同步 GPU，按 `nano_step_编号` 归类。汇总表中 `attention_ms` 统计 FlashAttention 或 Split-KV 与合并内核，`kv_unpack_ms` 单列还原 KV 的内核。内核按名称分类，耗时之和不能直接用来推算 CPU 耗时。
+
+在上述 0.6B 模型上交换两种模式的测试顺序，每种顺序各计时 10 轮。每轮有 1 步 Prefill、1 步混合调度和 31 步纯 Decode。INT8 每轮重放 31 次，回退 0 次。两种顺序下，INT8 整批耗时中位数分别多 14.16 和 3.95 ms。单独计时的混合步骤分别多 7.67 和 4.93 ms。两次 INT8 时间线里，这一步的 28 次 KV 还原内核合计各约 0.33 ms。仍需单独验证 CPU 提交、GPU 等待和其他内核的影响。
+
+### 接入 INT8 图重放前的实测（9877449）
+
+RTX 5070 Ti 单卡，PyTorch 2.8.0+cu128。每组独立进程，64 个物理块，每块 256 个 token。用 `bench_kv_engine.py` 预热后测 5 轮，按耗时中位数计算吞吐量。4B 的 `--gpu-memory-utilization` 设为 0.90。混合输入长 128、512、1024、2048，每条生成 32 个 token。计时包含 Prefill 和 Decode。峰值取三个计时场景中最高的 PyTorch 已分配显存，单位与 KV 池均为 MiB。
+
+| 模型 | 执行方式 | KV 池含 scale | 峰值 | 混合输出 token/s | 同上下文 Top-1 一致 | 贪心输出完全一致 |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen3-0.6B | BF16 Eager | 1792 | 3013.1 | 218.54 | 192/192 | 6/6 |
+| Qwen3-0.6B | INT8 Eager | 924 | 2149.6 | 170.76 | 177/192 | 2/6 |
+| Qwen3-0.6B | BF16 Graph | 1792 | 3021.2 | 757.16 | 192/192 | 6/6 |
+| Qwen3-4B | BF16 Eager | 2304 | 10222.6 | 137.97 | 192/192 | 6/6 |
+| Qwen3-4B | INT8 Eager | 1188 | 9106.6 | 99.38 | 188/192 | 3/6 |
+| Qwen3-4B | BF16 Graph | 2304 | 10230.7 | 174.21 | 192/192 | 6/6 |
+
+两个模型的缓存池均节省 48.44%。权重仍使用 BF16，因此整体峰值降幅更小。在这组负载上，INT8 的吞吐量低于 BF16 Eager。BF16 Graph 展示默认路径的表现。两项一致性都以同模型的 BF16 Eager 为参照。前者在同一文档的六个片段上逐步喂入相同原文，后者比较六条问答最多 48 个输出 token 的完整 ID 序列。样本仅用于检查生成差异，不能用作通用准确率。
+
+
+### INT8 分页缓存与写时复制
+
+[分页读写](../nanovllm/kernels/kv_quant.py)为每层、每个 token 的每个 K/V 头单独保存一个 FP32 scale。调用 `CudaBlockCopier(int8_cache, max_num_seqs, scale_cache=scales, use_prefix=True)` 后，`copy_blocks(tasks)` 在一次内核启动中复制 INT8 数据和对应的 scale。两池形状分别为 `[2, L, P, B, H, D]` 和 `[2, L, P, B, H, 1]`。复制器按 scale 首地址和每个 token 的字节数选择 16、8 或 4 字节的复制宽度。例如每卡 2 个 KV 头、地址按 8 字节对齐时，一个 `uint2` 恰好复制一个 token 的两个 scale，无需补齐。
+
+运行 `python tests/test_kv_quant.py` 验证分页读写，运行 `python tests/test_cuda_kv_copy.py` 验证复制后的前缀与独立追加。运行 `python tests/test_int8_engine.py` 检查引擎接入、显存预算和混合读写。
+
+### 单请求 INT8 Split-KV Attention
+
+[`int8_decode_attention`](../nanovllm/kernels/kv_attention.py) 接收一层的 BF16 Q、已经写入当前 token 的 INT8 K/V 池、两个 FP32 scale 池、一维 INT32 块表和有效长度。Q 和输出的形状为 `[Q 头数, 128]`。K/V 池首地址需按 16 字节对齐。单请求接口可单独测试，引擎统一使用下文的多请求入口。
+
+[`split_kv`](../nanovllm/kernels/kv_attention.cu) 按 KV 头和序列分段启动线程块。同组 Q 头共享反量化后的 K/V，每个 Warp 逐批计算注意力分数，在线更新最大分数、分母和 128 维分子。第二个内核 `merge_kv` 先统一各段的最大分数，再修正分子、分母并归一化。
+
+- `split_size` 是一个 CUDA Block 负责的最大 token 数，独立于 KV 物理页大小。第一阶段启动 `KV 头数 × ceil(序列长度 / split_size)` 个 Block。切得越短，可并行的 Block 越多，第二阶段需要合并的结果也越多。临时工作区占用 `Q 头数 × ceil(序列长度 / split_size) × 130 × 4` 字节。
+- `tile_size` 是每个 Warp 每轮处理的位置数，可选 4、8、16 或 32。较大的 TILE 能减少块内同步轮数，但可能增加寄存器和共享内存用量。每种版本首次使用时通过 NVRTC 编译，此后在进程内复用。
+- 两个参数默认均为 `None`。[`select_attention_config`](../nanovllm/kernels/kv_attention.py) 根据 GQA 分组和输入长度设定目标 Block 数，从 16、32、64、128、256 中选择让实际 Block 数最接近目标的段长，再根据分组、实际 Block 数和有效段长选择 TILE。例如 `select_attention_config(2, 8, 8192)` 返回 `(128, 8)`，第一阶段有 `8 × 64 = 512` 个 Block。选择结果按输入参数缓存。
+- 只传 `split_size=256` 可复现上一版自动选择 TILE 的策略。只传 `tile_size=8` 时仍会自动选择段长。也可同时固定两项。自动策略使用 RTX 5070 Ti 的经验阈值，运行时不会逐个试跑。换卡后可用下面的最后一条命令重新比较。
+
+```bash
+python tests/test_cuda_kv_attention.py
+python bench_kv_attention.py --model-path "$MODEL"
+python bench_kv_decode.py --model-path "$MODEL" --output .cache/day18/decode.csv
+python bench_kv_decode.py --model-path "$MODEL" --lengths 4096 8192 --split-sizes auto 256 128 64 32 16 --tile-sizes auto 4 8 16 32 --output .cache/day18/joint.csv
+```
+
+第一个脚本无需权重。后两个脚本默认使用 Qwen3-0.6B，分别检查量化误差和单层注意力耗时。Decode 基准从一次完整的因果 Prefill 取各前缀最后一个位置的 Q 和对应 K/V，对比 BF16 分页 FlashAttention、Triton 反量化后调用 FlashAttention、融合的 INT8 Split-KV。CSV 的 `group_size`、`split_size` 和 `tile_size` 记录实际使用的 GQA 分组大小、段长和 TILE。计时覆盖 CUDA Graph 中的读取和计算，排除模型加载、KV 写入、Python 参数选择、编译和块表校验。它衡量的是单个算子的 GPU 耗时，端到端生成速度需要另外测量。
+
+### 多请求 Split 任务表
+
+[`SplitTaskManager`](../nanovllm/engine/split_task_manager.py) 在 CPU 上维护每个请求的分段及反向索引。删除任务时用数组尾部的任务填空，更新它的反向索引。同一位置被改写多次时只上传最终值。[`CudaSplitTable`](../nanovllm/kernels/split_table.py) 在显存中保存这张表，供下方的多请求算子使用。
+
+```python
+from nanovllm.engine.split_task_manager import SplitTaskManager
+from nanovllm.kernels.split_table import CudaSplitTable
+
+manager = SplitTaskManager()
+table = CudaSplitTable(manager, capacity=64)  # 容量按总段数计算
+for seq_id, length in enumerate((128, 512, 2048, 8192)):
+    manager.update_seq(seq_id, length, split_size=256)
+active = table.sync()  # [43, 2]，每行存放请求编号和局部分段编号
+manager.update_seq(1, 513, split_size=256)
+active = table.sync()  # [44, 2]，复用同一块显存
+```
+
+一个管理器对应一张 GPU 表。每轮维护完任务后调用一次 `sync()`，返回的视图供当轮各层使用。首次同步复制整表，只删除表尾时直接缩短视图。其余更新按全量的每行 8 字节和增量的每行 12 字节估算。预计节省超过 `min_saved_bytes` 时，上传改动并启动 [Scatter 内核](../nanovllm/kernels/split_table.cu)。默认阈值为 4096 字节，来自 WSL 上的 RTX 5070 Ti 测试。传入 `min_saved_bytes=0` 可在小表上观察增量路径。
+
+运行 `python tests/test_split_task_manager.py` 和 `python tests/test_cuda_split_table.py` 分别验证 CPU 索引和 GPU 同步。
+
+### 多请求 INT8 Split-KV Attention
+
+[`Int8DecodeBatch`](../nanovllm/kernels/kv_batch.py) 在每轮 Decode 开始前调用一次 `prepare`，然后每层调用一次 `run`。同一批的请求共用一个段长，默认根据这批请求的实际长度自动选择。通过 `batch.split_size` 和 `batch.num_splits` 查看本轮段长和总段数。传入 `prepare(..., split_size=256)` 可复现上一版策略。TILE 由 `run` 按实际 Block 数和 GQA 分组选择，也可通过 `tile_size=8` 固定。选择 INT8 后，`LLM.generate` 的纯 Decode 批次调用这个入口。
+
+```python
+from nanovllm.kernels.kv_batch import Int8DecodeBatch
+
+batch = Int8DecodeBatch(capacity=128, kv_heads=8, group_size=2)
+batch.prepare([27, 40, 3, 999], [128, 512, 2048, 8192])
+assert (batch.split_size, batch.num_splits) == (128, 85)
+# q 和输出为 [4, Q 头数, 128]，block_table 为 [4, 每行页数]，两者行序与 prepare 相同。
+out = batch.run(q, k_cache, v_cache, k_scale, v_scale, block_table)
+```
+
+每个候选段长 `s` 对应的第一阶段 Block 数为 `kv_heads × sum(ceil(length / s))`。每条请求单独向上取整，末尾不足一段也需要独立计算。`kv_heads` 是每卡 KV 头数，`group_size` 是每个 KV 头对应的 Q 头数。两者只用于调度估计，默认值 8 和 2 对应单卡 Qwen3-0.6B。其他模型应按实际分组传入，例如单卡 Qwen3-4B 使用 8 和 4。
+
+上例按 128 切段时四行分别有 1、4、16、64 段，共 680 个 Block。固定 256 时有 43 段，共 344 个 Block。两者距离本例的目标 512 都差 168，优先选择并行度较高的一侧。如果任务表只能容纳 64 段，自动选择会跳过 128，改用 256。更多分段也会增加合并开销和工作区用量。工作区大小为 `Q 头数 × 总段数 × 130 × 4` 字节。
+
+自动选择使用 RTX 5070 Ti 上的经验规则。常规候选为 16、32、64、128、256，较大的 GQA 分组在低并发下还会尝试 512。单请求沿用单请求选择函数。容量不足时会延长分段，至少须为每条请求预留一个槽位。手动指定的段长不会被更改，超出容量会报错。总段数受 Grid Y 限制，最多 65535。
+
+请求编号映射到可复用的槽位，槽位再映射到当前输入行。即使交换删除改变了任务顺序，`split_kv` 也会按各行起点加上局部段号写入工作区。`merge_kv` 按行合并，输出顺序与 Q 一致。应在同一 CUDA 流上准备和执行。
+
+`capacity` 限制分段总数，`max_num_seqs` 限制请求数，后者默认 512。请求表的每行存放长度、段起点、段数。另一块固定显存 `metadata` 的前三个 int32 依次为实际总段数、实际请求数、段长，之后是槽位到本轮行号的映射。`prepare` 只更新两块显存的有效范围。缩批后仍然保留高编号槽位所需的映射。
+
+单层测试可通过 `prepare(..., split_bucket=64)` 固定首阶段 Grid Y 和工作区跨度。图内 TILE 在捕获时按桶容量选择，自动选择时上限取最短候选段长 16。直接重放单层图时，输入和缓存地址要保持不变，请求行数和总段数均须在图容量内。引擎自动检查这些条件。
+
+运行 `python tests/test_cuda_kv_batch.py` 对照 FP32 参考计算。运行 `python bench_kv_batch.py --model-path "$MODEL" --split-size auto` 对比逐请求、固定 256 和自动段长。也可传 `--split-size 128` 测试一个指定值。测量使用同一篇文档的不同前缀，给每条请求分配独立的物理页。CSV 的 `speedup_vs_256` 为固定段长 256 的 GPU 耗时除以本轮方案耗时，实际配置相同时共用一条计时。`prepare_us` 和 `fixed_prepare_us` 单独记录分段映射不变时每轮准备与同步的耗时。GPU 计时排除准备、写入 KV 和页号校验，无法直接推算端到端生成速度。

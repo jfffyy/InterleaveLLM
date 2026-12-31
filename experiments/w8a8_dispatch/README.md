@@ -1,4 +1,17 @@
-# V10 · Qwen3 整模型 W8A8 动态分派
+# Qwen3 推理实验
+
+[项目首页](../../README.md) · [跨模型对照](CROSS_MODEL.md) · [逐轮数据](cross_model_rounds.csv)
+
+| 要验证的问题 | 报告 | 实验入口 |
+|---|---|---|
+| 换到 1.7B 和 4B，W8A8 收益如何变化？ | [官方 vLLM 同精度对照](CROSS_MODEL.md) | [权重导出](export_w8a8.py) · [计时与汇总](bench_vllm.py) |
+| 等待时间与吞吐如何取舍？ | [调度策略对照](V30.md) · [0.6B 官方对照](VLLM.md) | [引擎回放](bench_graph_engine.py) |
+| 输入长度变化时，哪些请求能复用一张图？ | [分桶与填充](V29.md) · [图的显存预算](V24.md) | [图策略](../../nanovllm/engine/graph_policy.py) |
+| 哪些矩阵形状适合自定义 CUDA 内核？ | [共享权重](V12.md) · [性能回退分析](V11.md) | [算子分派](../../nanovllm/kernels/w8a8/dispatch.py) |
+
+下文记录早期动态分派实验。当前默认保留模型原精度。`linear_backend="w8a8"` 启用 INT8 投影，`"w8a8_dispatch"` 按形状选择融合内核，`"w8a8_v12"` 只针对 Qwen3-0.6B 的两种 32 行 Decode 投影形状。最新跨模型实验使用 `"w8a8"`。
+
+## V10 · Qwen3 整模型 W8A8 动态分派
 
 [Day28 的 Prefill CUDA Graph 对照](PREFILL.md) 测量固定长度输入的首 token 延迟，并用 Nsight Systems 区分内核执行时间与启动间隙。
 
