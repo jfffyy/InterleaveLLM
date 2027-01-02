@@ -25,6 +25,7 @@ from nanovllm.serving import RequestTiming, ServiceControl, ServiceError, Servic
 
 
 logger = logging.getLogger(__name__)
+_TOKEN_BUDGET = 512
 
 
 class GenerateRequest(BaseModel):
@@ -233,7 +234,9 @@ async def lifespan(app: FastAPI):
     model = os.path.expanduser(os.getenv("MODEL", "/mnt/d/sdxx/models/Qwen3-0.6B"))
     limits = ServiceLimits.from_env()
     async with AsyncLLM(
-        model, max_requests=limits.max_active_requests, decode_first=True, max_num_seqs=8, max_num_batched_tokens=512,
+        model, max_requests=limits.max_active_requests, decode_first=True,
+        # 每条序列至少使用一个 token，调度上限同时受生成名额和单步预算约束。
+        max_num_seqs=min(limits.max_active_requests, _TOKEN_BUDGET), max_num_batched_tokens=_TOKEN_BUDGET,
         max_model_len=4096, gpu_memory_utilization=float(os.getenv("GPU_MEMORY_UTILIZATION", "0.6")),
     ) as engine:
         app.state.engine = engine

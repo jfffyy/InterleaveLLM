@@ -372,6 +372,19 @@ class ServerTest(_ServerCase):
         self.assertEqual(len(self.engine.closed), 3)
 
 
+class EngineCapacityTest(unittest.IsolatedAsyncioTestCase):
+    async def test_batch_size_follows_admission_up_to_the_token_budget(self):
+        for active, batch in ((1, 1), (8, 8), (16, 16), (1024, 512)):
+            limits = ServiceLimits(max_active_requests=active)
+            with (self.subTest(active=active), patch.object(ServiceLimits, "from_env", return_value=limits),
+                  patch("server.AsyncLLM", return_value=FakeEngine()) as loader):
+                async with app.router.lifespan_context(app):
+                    kwargs = loader.call_args.kwargs
+                    self.assertEqual(kwargs["max_requests"], active)
+                    self.assertEqual(kwargs["max_num_seqs"], batch)
+                    self.assertEqual(kwargs["max_num_batched_tokens"], 512)
+
+
 class OpenAIServiceTest(_ServerCase):
     async def chat(self, text, **options):
         body = {"model": "local-model", "messages": [{"role": "user", "content": text}], **options}

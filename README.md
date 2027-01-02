@@ -176,7 +176,7 @@ with OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local", max_retries=0)
 
 | 环境变量 | 默认值 | 作用 |
 |---|---:|---|
-| `LLM_MAX_ACTIVE_REQUESTS` | 8 | 同时占用生成名额的请求上限，单步调度仍最多处理 8 条序列 |
+| `LLM_MAX_ACTIVE_REQUESTS` | 8 | 生成名额上限。单步调度最多处理同样多的序列，同时受 512 个 token 的预算限制 |
 | `LLM_MAX_WAITING_REQUESTS` | 64 | 进入引擎前最多允许多少条请求排队，设为 0 可关闭排队 |
 | `LLM_RATE_LIMIT_RPS` | 10 | 每秒补充的令牌数，设为 0 可关闭限流 |
 | `LLM_RATE_LIMIT_BURST` | 20 | 令牌桶容量，启动时为满桶 |
@@ -212,6 +212,8 @@ python bench_http.py --rates 5 10 0 --requests 32 --concurrency 64 --max-tokens 
 - 每档单独发 32 条，按计划等间隔到达，`0` 表示同时到达。客户端在整组测试前预热 2 条。默认用短数字序列续写。可加 `--prompts 文件路径` 循环读取每行一条的文本，含换行的提示词用 `.jsonl` 文件，每行一个 JSON 字符串。
 - 默认限流会让部分突发请求收到 429。要测引擎容量，在本机启动服务前设置 `LLM_RATE_LIMIT_RPS=0`。终端会列出各轮成功数、失败原因、吞吐和延迟，JSON 额外记录各请求的时间戳及 P50、P95、P99。
 - TTFT 从计划到达到客户端收到首个 token，E2E 到整条流结束。客户端等待时间包含并发上限带来的延迟。只有完成的请求参与生成延迟统计，成功输出的 token 数除以整轮耗时得到吞吐。失败请求仍占用整轮时间。
+
+在 RTX 5070 Ti 上测试 Qwen3-0.6B，固定 16 个生成名额和每秒 30 条短请求，将引擎单步序列上限从 8 调到 16 后，三轮吞吐中位数从 **1158 提高到 1564 token/s**，客户端 TTFT P95 从 886 降至 260 ms。这组测试关闭了限流。低负载时差异很小，默认仍为 8 个名额。[ShareGPT 复测、取舍与复现命令](docs/http-benchmark.md) · [逐轮数据](docs/http_rounds.csv)
 
 ### 试用双模型投机解码
 
