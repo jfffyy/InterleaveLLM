@@ -102,6 +102,17 @@ class Scheduler:
     def is_finished(self):
         return not self.waiting and not self.running
 
+    def cancel(self, seq: Sequence) -> bool:
+        """只能在两次 step 之间调用。分块 Prefill 中的等待请求也可能持有 KV 页。"""
+        if seq.is_finished:
+            return False
+        queue = self.running if seq.status == SequenceStatus.RUNNING else self.waiting
+        queue.remove(seq)
+        self.block_manager.deallocate(seq)
+        seq.num_scheduled_tokens = 0
+        seq.status = SequenceStatus.FINISHED
+        return True
+
     def add(self, seq: Sequence):
         if self.speculative_k and (type(seq.max_tokens) is not int or seq.max_tokens < 1):
             raise ValueError("投机请求的 max_tokens 必须为正整数")
