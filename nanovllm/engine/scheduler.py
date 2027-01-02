@@ -155,15 +155,15 @@ class Scheduler:
             # 保留一个位置给修正或奖励 token。草稿模型还可能需要补算上轮落后的尾部。
             k = min(self.speculative_k, self.max_num_batched_tokens // len(seqs) - 1,
                     min(s.max_tokens - s.num_completion_tokens - 1 for s in seqs))
-            if (not self.lazy_draft_prefill
-                    and sum(len(s) - s.draft_num_cached_tokens for s in seqs) > self.max_num_batched_tokens):
-                k = 0
             if self.speculative_controller is not None:
                 limit = k
                 k = self.speculative_controller.choose_k(len(seqs), limit)
             if k:
                 k = self.block_manager.reserve_lookahead(seqs, k)
-            if k and self.lazy_draft_prefill:
+            # 普通 Decode 不推进草稿 KV。单行积压超预算时先分段补算，行间由验证微批拆分。
+            if k and (self.lazy_draft_prefill or any(
+                len(s) - s.draft_num_cached_tokens > self.max_num_batched_tokens for s in seqs
+            )):
                 draft_chunks, draft_starts = self.block_manager.plan_draft_prefill(seqs, self.max_num_batched_tokens)
         plan = StepPlan(items=tuple(items), copy_tasks=tuple(copy_tasks), speculative_k=k,
                         speculative_limit=limit, lazy_draft_prefill=self.lazy_draft_prefill,
