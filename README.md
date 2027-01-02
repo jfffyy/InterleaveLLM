@@ -201,6 +201,18 @@ curl -sS http://127.0.0.1:8000/metrics | python -m json.tool
 
 运行 `python -m unittest discover -s tests -p test_server.py` 可在不加载权重的情况下验证服务行为。
 
+#### HTTP 并发压测
+
+[bench_http.py](bench_http.py) 从独立客户端读取 `/generate` 的 SSE 流。每个 token 都有序号，汉字尚未解码出可见字符时也能准确计时。服务启动后，另开终端运行以下命令。
+
+```bash
+python bench_http.py --rates 5 10 0 --requests 32 --concurrency 64 --max-tokens 64 --output .cache/http.json
+```
+
+- 每档单独发 32 条，按计划等间隔到达，`0` 表示同时到达。客户端在整组测试前预热 2 条。默认用短数字序列续写。可加 `--prompts 文件路径` 循环读取每行一条的文本，含换行的提示词用 `.jsonl` 文件，每行一个 JSON 字符串。
+- 默认限流会让部分突发请求收到 429。要测引擎容量，在本机启动服务前设置 `LLM_RATE_LIMIT_RPS=0`。终端会列出各轮成功数、失败原因、吞吐和延迟，JSON 额外记录各请求的时间戳及 P50、P95、P99。
+- TTFT 从计划到达到客户端收到首个 token，E2E 到整条流结束。客户端等待时间包含并发上限带来的延迟。只有完成的请求参与生成延迟统计，成功输出的 token 数除以整轮耗时得到吞吐。失败请求仍占用整轮时间。
+
 ### 试用双模型投机解码
 
 准备两套词表和 token ID 映射相同的本地 BF16 Qwen3 权重。在单卡上运行，使用默认的投影层、KV 精度和 `graph_policy="off"`。

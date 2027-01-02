@@ -45,16 +45,8 @@ def calculate_metrics(arrival_ms, token_times):
     }
 
 
-def summarize(requests):
-    """TTFT、TPOT、E2E 按请求统计，ITL 汇总所有相邻 token 间隔。"""
-    duration_ms = max(r["finish_ms"] for r in requests) - min(r["arrival_ms"] for r in requests)
-    total = sum(len(r["token_times"]) for r in requests)
-    samples = {
-        "ttft": [r["ttft"] for r in requests],
-        "e2e": [r["e2e"] for r in requests],
-        "tpot": [r["tpot"] for r in requests if r["tpot"] is not None],
-        "itl": [gap for r in requests for gap in r["itl"]],
-    }
+def summarize_latencies(samples):
+    """引擎回放和 HTTP 压测使用相同的分位数算法。"""
     latency_ms = {}
     for name, values in samples.items():
         # 只生成一个 token 的请求没有 TPOT 和 ITL，不能按 0 ms 参与统计。
@@ -63,6 +55,19 @@ def summarize(requests):
             p50, p95, p99 = np.percentile(values, [50, 95, 99]).tolist()
             latency_ms[name] = dict(count=len(values), mean=sum(values) / len(values),
                                     p50=p50, p95=p95, p99=p99)
+    return latency_ms
+
+
+def summarize(requests):
+    """TTFT、TPOT、E2E 按请求统计，ITL 汇总所有相邻 token 间隔。"""
+    duration_ms = max(r["finish_ms"] for r in requests) - min(r["arrival_ms"] for r in requests)
+    total = sum(len(r["token_times"]) for r in requests)
+    latency_ms = summarize_latencies({
+        "ttft": [r["ttft"] for r in requests],
+        "e2e": [r["e2e"] for r in requests],
+        "tpot": [r["tpot"] for r in requests if r["tpot"] is not None],
+        "itl": [gap for r in requests for gap in r["itl"]],
+    })
     return {
         "output_tokens": total,
         "duration_ms": duration_ms,
