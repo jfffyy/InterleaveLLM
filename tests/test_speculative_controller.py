@@ -157,6 +157,24 @@ def step(llm, tokens, ms=12):
 
 
 class EngineFeedbackTest(unittest.TestCase):
+    def test_probe_after_ordinary_decode_exceeds_draft_budget(self):
+        llm = engine()
+        llm.scheduler.max_num_batched_tokens = 6
+        seqs = [llm.add_request([i], SamplingParams()) for i in (1, 2)]
+        step(llm, [3, 4])
+        for _ in range(3):
+            step(llm, [5, 6])
+        # 首次探测验证 2 * (2 + 1) 个位置，草稿首步却有 2 * (3 + 1) 个输入。
+        self.assertEqual([len(s) - s.draft_num_cached_tokens for s in seqs], [4, 4])
+        llm.model_runner.call.side_effect = lambda _, batch, plan: [[7], [8]] if plan.speculative_k else [7, 8]
+        llm.step()
+        plan = llm.model_runner.call.call_args.args[2]
+        self.assertEqual(plan.speculative_k, 2)
+        self.assertEqual(plan.draft_chunks, ())
+        self.assertEqual(llm.speculative_stats[2]["probe_count"], 1)
+        self.assertEqual(llm.scheduler_stats["draft_backfill_tokens"], 6)
+        self.assertEqual([s.draft_num_cached_tokens for s in seqs], [5, 5])
+
     def test_prefill_and_mixed_batches_do_not_count(self):
         llm = engine()
         for i in range(2):

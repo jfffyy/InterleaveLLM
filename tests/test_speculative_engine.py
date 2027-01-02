@@ -110,6 +110,21 @@ class SpeculativeSchedulerTest(unittest.TestCase):
         self.assertEqual((a.num_cached_tokens, a.draft_num_cached_tokens), (5, 5))
         self.assertEqual((b.num_cached_tokens, b.draft_num_cached_tokens), (5, 4))
 
+    def test_single_row_catches_up_after_mixed_steps(self):
+        scheduler = make_scheduler(budget=2)
+        a = prefill(scheduler, 1)
+        for _ in range(3):
+            scheduler.add(Sequence([3], SamplingParams(max_tokens=1)))
+            seqs, plan = scheduler.schedule(decode_first=True)
+            scheduler.postprocess(seqs, [12, 21], plan)
+
+        seqs, plan = scheduler.schedule()
+        self.assertEqual(plan.speculative_k, 1)
+        self.assertEqual(plan.draft_chunks, ((0, 1, 3),))
+        self.assertEqual(plan.draft_starts, (3,))
+        scheduler.postprocess(seqs, [[13]], plan)
+        self.assertEqual((a.num_cached_tokens, a.draft_num_cached_tokens), (5, 5))
+
     def test_branches_own_separate_pages_before_verification(self):
         scheduler = make_scheduler()
         parent = Sequence([1, 2], SamplingParams(n=2, max_tokens=4))
@@ -148,6 +163,7 @@ class SpeculativeGraphTest(unittest.TestCase):
     def setUp(self):
         self.addCleanup(reset_context)
         runner = self.runner = ModelRunner.__new__(ModelRunner)
+        runner.config = SimpleNamespace(max_num_batched_tokens=512)
         runner.enforce_eager = False
         runner.block_size = 256
         runner.graph_bs = [1, 2, 4]
@@ -177,6 +193,19 @@ class SpeculativeGraphTest(unittest.TestCase):
         self.assertEqual(slots.tolist(), [261, 1023, 0, 515])
         self.assertIsNone(runner._decode_graph(3, 3, draft=True))
         self.assertIsNone(runner._decode_graph(5, 1, draft=True))
+
+    def test_first_draft_forward_respects_budget_per_microbatch(self):
+        self.runner.config.max_num_batched_tokens = 6
+        seqs = [Sequence([i] * 5) for i in range(3)]
+        for seq, cached in zip(seqs, (1, 2, 2)):
+            seq.draft_num_cached_tokens = cached
+
+        def verify(runner, batch, k, starts):
+            return torch.tensor([[s.last_token] for s in batch])
+
+        with patch("nanovllm.engine.speculative._run_batch", side_effect=verify) as run:
+            self.assertEqual(run_speculative(self.runner, seqs, 1), [[0], [1], [2]])
+        self.assertEqual([c.args[1] for c in run.call_args_list], [seqs[:1], seqs[1:]])
 
     def test_long_backlog_prefills_first_then_replays(self):
         runner = self.runner

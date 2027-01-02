@@ -156,8 +156,18 @@ def run_speculative(
         # 共享整页和超出首步预算的历史只写 KV，不计算词表 logits。
         for row, start, end in draft_chunks:
             runner.draft_model(*runner.prepare_prefill([seqs[row]], draft_ranges=[(start, end)]))
-        chunks = [_run_batch(runner, seqs[i:i + size], k, draft_starts[i:i + size])
-                  for i in range(0, len(seqs), size)]
+        # 每个微批要同时容纳验证 logits 和草稿首步的变长输入。
+        chunks = []
+        begin = tokens = 0
+        budget = runner.config.max_num_batched_tokens
+        for i, seq in enumerate(seqs):
+            start = draft_starts[i] if draft_starts else seq.draft_num_cached_tokens
+            count = len(seq) - start
+            if i - begin == size or tokens + count > budget:
+                chunks.append(_run_batch(runner, seqs[begin:i], k, draft_starts[begin:i]))
+                begin, tokens = i, 0
+            tokens += count
+        chunks.append(_run_batch(runner, seqs[begin:], k, draft_starts[begin:]))
         rows = torch.cat(chunks).tolist()
         return [[token for token in row if token >= 0] for row in rows]
     finally:
