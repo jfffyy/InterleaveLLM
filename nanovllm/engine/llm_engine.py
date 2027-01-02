@@ -15,10 +15,16 @@ from nanovllm.engine.model_runner import ModelRunner
 class LLMEngine:
 
     def __init__(self, model, **kwargs):
-        config_fields = {field.name for field in fields(Config)}
+        config_fields = {field.name for field in fields(Config) if field.init}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
         self.decode_first = config.decode_first
+        self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
+        if config.draft_model is not None:
+            draft_tokenizer = AutoTokenizer.from_pretrained(config.draft_model, use_fast=True)
+            if self.tokenizer.get_vocab() != draft_tokenizer.get_vocab():
+                raise ValueError("草稿模型和目标模型的 token ID 映射不同")
+        config.eos = self.tokenizer.eos_token_id
         Sequence.block_size = config.kvcache_block_size
         self.ps = []
         self.events = []
@@ -30,8 +36,6 @@ class LLMEngine:
             self.ps.append(process)
             self.events.append(event)
         self.model_runner = ModelRunner(config, 0, self.events)
-        self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
-        config.eos = self.tokenizer.eos_token_id
         self.scheduler = Scheduler(config)
         atexit.register(self.exit)
 
@@ -46,8 +50,14 @@ class LLMEngine:
 
     @property
     def scheduler_stats(self) -> dict:
-        """本次调度器中各种决策的次数，固定调度下为空。"""
+        """返回调度决策计数和投机解码的累计统计。"""
         return dict(self.scheduler.stats)
+
+    @property
+    def speculative_stats(self) -> dict:
+        """每个并发桶的当前状态及按实际 K 统计的累计数据。"""
+        controller = self.scheduler.speculative_controller
+        return controller.snapshot() if controller is not None else {}
 
     @property
     def graph_stats(self) -> dict:
@@ -74,12 +84,26 @@ class LLMEngine:
         # 分别统计两种阶段的 token 数量
         prefill = plan.prefill_tokens
         decode = plan.decode_tokens
+        start = perf_counter() if plan.speculative_limit is not None else None
         try:
             token_ids = self.model_runner.call("run", seqs, plan)
         except Exception:
             self.scheduler.abort_step(seqs)
             raise
         finished = self.scheduler.postprocess(seqs, token_ids, plan)
+        if plan.speculative_k:
+            # 吞吐统计只计入真正追加的 token，不计被拒绝的候选。
+            decode = sum(len(seq) - item.start - 1 for seq, item in zip(seqs, plan.items))
+        if start is not None:
+            # run 已通过 tolist() 取回 token。计入回传、EOS 裁剪和 KV 回收，不额外同步。
+            elapsed_ms = (perf_counter() - start) * 1000
+            batch = len(seqs)
+            extra_per_row = (decode - batch) / batch
+            controller = self.scheduler.speculative_controller
+            assert controller is not None
+            controller.update(
+                batch, plan.speculative_k, extra_per_row, elapsed_ms, limit=plan.speculative_limit,
+            )
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in finished]
         return outputs, prefill, decode
 

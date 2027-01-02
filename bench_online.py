@@ -146,9 +146,14 @@ def run_requests(llm, prompts, sampling_params, arrival_ms=None, *, after_tokens
         for i, count in before.items():
             seq = active[i]
             row = requests[i]
-            if seq.num_completion_tokens > count:
+            added = seq.num_completion_tokens - count
+            if added == 1:
                 row["token_times"].append(step_end)
                 row["token_ids"].append(seq.last_token)
+            elif added > 1:
+                # 一次验证可以交付多个 token。它们同时对外可见，组内 ITL 为 0。
+                row["token_times"].extend([step_end] * added)
+                row["token_ids"].extend(seq.token_ids[-added:])
             if seq.num_cached_tokens or seq.num_completion_tokens:
                 row.setdefault("first_step_ms", step_start)
             if seq.is_finished:
@@ -181,6 +186,13 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-path", default=os.getenv("MODEL", "/mnt/d/sdxx/models/Qwen3-0.6B"))
+    parser.add_argument("--draft-model", type=os.path.expanduser, help="本地 Qwen3 草稿模型目录")
+    parser.add_argument("--speculative-k", type=int, default=4, help="每条请求的最大候选数，0 关闭投机解码")
+    parser.add_argument("--speculative-policy", choices=("fixed", "adaptive"), default="fixed",
+                        help="使用固定 K 或按纯 Decode 的历史耗时自动选择 K")
+    parser.add_argument("--lazy-draft-prefill", action="store_true",
+                        help="首次执行投机时再补算草稿模型所需的历史 KV")
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.5)
     parser.add_argument("--simultaneous", action="store_true", help="让全部请求在 0 ms 到达")
     parser.add_argument("--output", type=Path, help="保存每步记录、各请求时间戳和统计结果到 JSON")
     parser.add_argument("--decode-first", action="store_true", help="优先调度 Decode，用剩余预算执行 Prefill")
@@ -207,7 +219,10 @@ def main():
         max_model_len=4096,
         max_num_batched_tokens=512,
         max_num_seqs=8,
-        gpu_memory_utilization=0.5,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        draft_model=args.draft_model,
+        speculative_k=args.speculative_k if args.draft_model else 0,
+        speculative_policy=args.speculative_policy, lazy_draft_prefill=args.lazy_draft_prefill,
         decode_first=args.decode_first or args.scheduling_policy != "static",
         scheduling_policy=args.scheduling_policy,
         prefill_burst_threshold=args.prefill_burst_threshold,
@@ -227,6 +242,9 @@ def main():
     report = run_requests(llm, prompts, params, arrivals)
     report["model"] = args.model_path
     report["config"] = config
+    if llm.speculative_stats:
+        report["speculative_history"] = llm.speculative_stats
+        print("自适应投机统计（含预热）", report["speculative_history"])
     if llm.scheduler_stats:
         report["scheduler"] = {k: v - prior_schedule.get(k, 0) for k, v in llm.scheduler_stats.items()}
         print("调度决策", report["scheduler"])

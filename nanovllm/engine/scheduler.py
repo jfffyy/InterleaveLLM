@@ -5,6 +5,7 @@ from time import monotonic
 from nanovllm.config import Config
 from nanovllm.engine.block_manager import AllocationStatus, BlockManager, PendingPrefixes
 from nanovllm.engine.sequence import SampleResult, Sequence, SequenceStatus
+from nanovllm.engine.speculative_controller import SpeculativeController
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,11 @@ class StepPlan:
 
     items: tuple[StepItem, ...]
     copy_tasks: tuple[tuple[int, int, int], ...] = ()
+    speculative_k: int = 0  # 纯 Decode 中每个请求额外验证的候选数
+    speculative_limit: int | None = None  # 仅自适应纯 Decode 记录本轮可用上限，0 也需要反馈
+    lazy_draft_prefill: bool = False
+    draft_chunks: tuple[tuple[int, int, int], ...] = ()  # 请求下标、起点、终点（不含）
+    draft_starts: tuple[int, ...] = ()  # 分段补算后，本轮首个候选的输入起点
 
     @property
     def prefill_tokens(self) -> int:
@@ -37,7 +43,7 @@ class StepPlan:
     def decode_tokens(self) -> int:
         """本轮 Decode 的 token 总数。"""
         return sum(
-            item.count for item in self.items
+            item.count + self.speculative_k for item in self.items
             if item.is_decode
         )
 
@@ -47,7 +53,10 @@ class StepPlan:
         return self.decode_tokens + self.prefill_tokens
 
     def get_sample_indices(self) -> tuple[list[int], list[int]]:
-        """获取需要采样的请求索引和对应的隐藏状态行索引。"""
+        """普通采样取每条请求的最后一行，投机验证需要逐行预测。"""
+        if self.speculative_k:
+            width = self.speculative_k + 1
+            return [i for i in range(len(self.items)) for _ in range(width)], list(range(self.total_tokens))
         seq_indices = []
         token_indices = []
         offset = 0
@@ -68,9 +77,17 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.enable_kv_reservation = config.enable_kv_reservation
         self.prefix_sharing = config.prefix_sharing
+        self.speculative_k = config.speculative_k if getattr(config, "draft_model", None) else 0
+        self.lazy_draft_prefill = bool(self.speculative_k and config.lazy_draft_prefill)
+        self.speculative_controller = (
+            SpeculativeController(self.speculative_k)
+            if self.speculative_k and config.speculative_policy == "adaptive" else None
+        )
+        self.max_model_len = getattr(config, "max_model_len", 0)
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
-        self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+        self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size,
+                                          lazy_draft_prefill=self.lazy_draft_prefill)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.max_skips = 3
@@ -86,6 +103,10 @@ class Scheduler:
         return not self.waiting and not self.running
 
     def add(self, seq: Sequence):
+        if self.speculative_k and (type(seq.max_tokens) is not int or seq.max_tokens < 1):
+            raise ValueError("投机请求的 max_tokens 必须为正整数")
+        if self.speculative_k and len(seq) + seq.max_tokens - 1 > self.max_model_len:
+            raise ValueError("投机请求的输入和生成预算超出 max_model_len")
         if self.policy == "latency":
             seq.enqueued_at = monotonic()
         self.waiting.append(seq)
@@ -127,7 +148,26 @@ class Scheduler:
 
             items.append(item)
 
-        plan = StepPlan(items=tuple(items), copy_tasks=tuple(copy_tasks))
+        k = 0
+        limit = None
+        draft_chunks = draft_starts = ()
+        if self.speculative_k and all(item.is_decode for item in items):
+            # 保留一个位置给修正或奖励 token。草稿模型还可能需要补算上轮落后的尾部。
+            k = min(self.speculative_k, self.max_num_batched_tokens // len(seqs) - 1,
+                    min(s.max_tokens - s.num_completion_tokens - 1 for s in seqs))
+            if (not self.lazy_draft_prefill
+                    and sum(len(s) - s.draft_num_cached_tokens for s in seqs) > self.max_num_batched_tokens):
+                k = 0
+            if self.speculative_controller is not None:
+                limit = k
+                k = self.speculative_controller.choose_k(len(seqs), limit)
+            if k:
+                k = self.block_manager.reserve_lookahead(seqs, k)
+            if k and self.lazy_draft_prefill:
+                draft_chunks, draft_starts = self.block_manager.plan_draft_prefill(seqs, self.max_num_batched_tokens)
+        plan = StepPlan(items=tuple(items), copy_tasks=tuple(copy_tasks), speculative_k=k,
+                        speculative_limit=limit, lazy_draft_prefill=self.lazy_draft_prefill,
+                        draft_chunks=draft_chunks, draft_starts=draft_starts)
         # 检查请求是否重复
         seq_ids = [item.seq_id for item in plan.items]
         assert len(set(seq_ids)) == len(seq_ids), "存在重复调度的请求"
@@ -338,18 +378,61 @@ class Scheduler:
             self.running.remove(seq)
             finished.append(seq)
 
+    def _commit_speculative(self, seq: Sequence, tokens: list[int], k: int, finished: list[Sequence]):
+        """同一请求的连续输出，区别于首次 Prefill 的 n 条候选回答。"""
+        if not seq.ignore_eos and self.eos in tokens:
+            tokens = tokens[:tokens.index(self.eos) + 1]
+        # 目标模型已计算 X 和接受前缀。全接受时，草稿模型少算最后一个候选。
+        target_end = seq.num_cached_tokens + len(tokens)
+        draft_end = min(target_end, seq.num_cached_tokens + k)
+        for token in tokens[:-1]:
+            seq.append_token(token)
+        if self.lazy_draft_prefill:
+            self.block_manager.hash_blocks(seq, ready=(seq.num_cached_tokens, target_end))
+            self.block_manager.mark_draft_ready(seq, draft_end)
+        else:
+            self.block_manager.hash_blocks(seq, ready=(seq.draft_num_cached_tokens, draft_end))
+        seq.num_cached_tokens = target_end
+        seq.draft_num_cached_tokens = draft_end
+        seq.num_scheduled_tokens = 0
+        self.block_manager.release_tail(seq, target_end)
+        self.stats["draft_tokens"] += k
+        self.stats["speculative_outputs"] += len(tokens)
+        self._append_sample(seq, tokens[-1], finished)
+
     def postprocess(
         self, seqs: list[Sequence], token_ids: list[SampleResult], plan: StepPlan,
     ) -> list[Sequence]:
         """返回本轮结束的全部请求，包括首个 token 就结束的子请求。"""
         finished = []
         completed_at = monotonic() if self.policy == "latency" else 0.0
+        if plan.speculative_k:
+            self.stats["speculative_steps"] += 1
+            self.stats["speculative_rows"] += len(seqs)
+            starts = plan.draft_starts or tuple(s.draft_num_cached_tokens for s in seqs)
+            self.stats["draft_backfill_tokens"] += (
+                sum(end - start for _, start, end in plan.draft_chunks)
+                + sum(s.num_cached_tokens - start for s, start in zip(seqs, starts))
+            )
         for seq, sample, item in zip(seqs, token_ids, plan.items, strict=True):
             assert seq.seq_id == item.seq_id
             assert seq.num_cached_tokens == item.start
             assert seq.num_scheduled_tokens == item.count
-            self.block_manager.hash_blocks(seq)
+            if plan.speculative_k:
+                assert isinstance(sample, list) and 1 <= len(sample) <= plan.speculative_k + 1
+                seq.last_token_at = completed_at
+                self._commit_speculative(seq, sample, plan.speculative_k, finished)
+                continue
+            # 混合批次或 k=0 的 Decode 只推进目标模型，草稿模型下次再补算。
+            if not self.speculative_k or self.lazy_draft_prefill or not item.is_decode:
+                self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
+            if self.speculative_k and not item.is_decode:
+                if self.lazy_draft_prefill:
+                    self.stats["draft_deferred_tokens"] += item.count
+                else:
+                    self.stats["draft_prefill_tokens"] += item.count
+                    seq.draft_num_cached_tokens = seq.num_cached_tokens
             seq.num_scheduled_tokens = 0
             if not item.needs_sample:
                 continue

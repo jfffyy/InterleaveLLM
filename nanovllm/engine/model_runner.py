@@ -13,6 +13,7 @@ from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
 from nanovllm.engine.scheduler import StepPlan
+from nanovllm.engine.speculative import MAX_DRAFT_BATCH, run_speculative, verification_workspace
 from nanovllm.kernels.kv_attention import SPLIT_SIZES
 from nanovllm.kernels.kv_batch import METADATA_HEADER, Int8DecodeBatch
 from nanovllm.kernels.kv_copy import CudaBlockCopier
@@ -66,6 +67,10 @@ class ModelRunner:
     # 预热期间还没有分配缓存。
     int8_batch: Int8DecodeBatch | None = None
     graph_manager = None
+    draft_model = None
+    draft_kv_cache = None
+    speculative_mark = None  # 仅性能分析时注册，普通推理不创建 CUDA Event。
+    draft_graph_replays = 0
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
         self.config = config
@@ -82,11 +87,38 @@ class ModelRunner:
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.dtype)
-        torch.set_default_device("cuda")
-        #self.model = Qwen3ForCausalLM(hf_config)
+        default_device = torch.get_default_device()
+        try:
+            torch.set_default_dtype(hf_config.dtype)
+            torch.set_default_device("cuda")
+            self._init_models(config)
+        except Exception:
+            dist.destroy_process_group()
+            raise
+        finally:
+            torch.set_default_device(default_device)
+            torch.set_default_dtype(default_dtype)
+        if config.graph_policy != "off":
+            from nanovllm.engine.graph_manager import GraphManager
+            self.graph_manager = GraphManager(self)
+
+        if self.world_size > 1:
+            if rank == 0:
+                self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)
+                dist.barrier()
+            else:
+                dist.barrier()
+                self.shm = SharedMemory(name="nanovllm")
+                self.loop()
+
+    def _init_models(self, config: Config):
+        hf_config = config.hf_config
         self.model = model_dict[self.model_type](hf_config)
         load_model(self.model, config.model)
+        if config.draft_model is not None:
+            # 两套权重都常驻后再测峰值，两个模型只初始化一次 NCCL。
+            self.draft_model = Qwen3ForCausalLM(config.draft_hf_config)
+            load_model(self.draft_model, config.draft_model)
         self.w8a8 = None
         if config.linear_backend != "auto":
             from nanovllm.layers.w8a8 import install_w8a8
@@ -101,20 +133,6 @@ class ModelRunner:
         self.allocate_kv_cache()
         if not self.enforce_eager:
             self.capture_cudagraph()
-        torch.set_default_device("cpu")
-        torch.set_default_dtype(default_dtype)
-        if config.graph_policy != "off":
-            from nanovllm.engine.graph_manager import GraphManager
-            self.graph_manager = GraphManager(self)
-
-        if self.world_size > 1:
-            if rank == 0:
-                self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)
-                dist.barrier()
-            else:
-                dist.barrier()
-                self.shm = SharedMemory(name="nanovllm")
-                self.loop()
 
     def exit(self):
         if self.graph_manager is not None:
@@ -130,7 +148,7 @@ class ModelRunner:
             if self.rank == 0:
                 self.shm.unlink()
         if not self.enforce_eager:
-            del self.graphs, self.graph_pool
+            del self.graphs, self.draft_graphs, self.graph_pool
         torch.cuda.synchronize()
         if self.w8a8 is not None:
             self.w8a8.close()
@@ -193,6 +211,12 @@ class ModelRunner:
         head_bytes = head_dim * dtype.itemsize + (4 if int8 else 0)
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_bytes
         budget = int(total * config.gpu_memory_utilization - used - peak + current)
+        if self.draft_model is not None:
+            draft = config.draft_hf_config
+            dim = getattr(draft, "head_dim", None) or draft.hidden_size // draft.num_attention_heads
+            draft_shape = (self.block_size, draft.num_key_value_heads, dim)
+            block_bytes += 2 * draft.num_hidden_layers * self.block_size * draft.num_key_value_heads * dim * draft.dtype.itemsize
+            budget -= verification_workspace(config)
         if getattr(config, "graph_policy", "off") != "off":
             # 为按需建图预留目标预算及 10% 的 LRU 缓冲。
             budget -= config.graph_budget_mib * (1 << 20) * 11 // 10
@@ -225,6 +249,11 @@ class ModelRunner:
         shape = (2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads)
         self.kv_cache = torch.empty((*shape, head_dim), dtype=dtype)
         self.kv_scales = torch.empty((*shape, 1), dtype=torch.float32) if int8 else None
+        if self.draft_model is not None:
+            self.draft_kv_cache = torch.empty(
+                (2, draft.num_hidden_layers, config.num_kvcache_blocks, *draft_shape), dtype=draft.dtype,
+            )
+            self._bind_cache(self.draft_model, self.draft_kv_cache)
         # 只有选择 CUDA 后端时才编译内核并预分配任务缓冲区。
         self.block_copier = None
         if config.cow_backend in ("cuda", "cuda_prefix"):
@@ -232,20 +261,26 @@ class ModelRunner:
             self.block_copier = CudaBlockCopier(
                 self.kv_cache, config.max_num_seqs, use_prefix=config.cow_backend == "cuda_prefix", **options,
             )
+        self._bind_cache(self.model, self.kv_cache, self.kv_scales)
+
+    def _bind_cache(self, model, cache, scales=None):
         layer_id = 0
-        for module in self.model.modules():
+        for module in model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
-                module.k_cache = self.kv_cache[0, layer_id]
-                module.v_cache = self.kv_cache[1, layer_id]
-                if self.kv_scales is not None:
-                    module.k_scale = self.kv_scales[0, layer_id]
-                    module.v_scale = self.kv_scales[1, layer_id]
+                module.k_cache = cache[0, layer_id]
+                module.v_cache = cache[1, layer_id]
+                if scales is not None:
+                    module.k_scale = scales[0, layer_id]
+                    module.v_scale = scales[1, layer_id]
                     module.int8_batch = self.int8_batch
                 layer_id += 1
 
     @torch.inference_mode()
-    def copy_blocks(self, copy_tasks: tuple[tuple[int, int, int], ...]):
+    def copy_blocks(self, copy_tasks: tuple[tuple[int, int, int], ...], *, copy_draft: bool = True):
         """执行 KV Cache 写时复制任务。"""
+        if copy_draft and self.draft_kv_cache is not None:
+            for src, dst, count in copy_tasks:
+                self.draft_kv_cache[:, :, dst, :count].copy_(self.draft_kv_cache[:, :, src, :count])
         if self.block_copier is not None:
             self.block_copier.copy_blocks(copy_tasks)
             return
@@ -263,7 +298,8 @@ class ModelRunner:
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
 
-    def prepare_prefill(self, seqs: list[Sequence], token_indices: list[int] | None = None):
+    def prepare_prefill(self, seqs: list[Sequence], token_indices: list[int] | None = None,
+                        *, draft_decode: bool = False, draft_ranges: list[tuple[int, int]] | None = None):
         input_ids = []
         positions = []
         cu_seqlens_q = [0]
@@ -272,10 +308,14 @@ class ModelRunner:
         max_seqlen_k = 0
         slot_mapping = []
         block_tables = None
-        for seq in seqs:
-            start = seq.num_cached_tokens
-            seqlen_q = seq.num_scheduled_tokens
-            end = start + seqlen_q
+        for row, seq in enumerate(seqs):
+            if draft_ranges is not None:
+                start, end = draft_ranges[row]
+            elif draft_decode:
+                start, end = seq.draft_num_cached_tokens, len(seq)
+            else:
+                start, end = seq.num_cached_tokens, seq.num_cached_tokens + seq.num_scheduled_tokens
+            seqlen_q = end - start
             seqlen_k = end
             if seq.token_ids:
                 input_ids.extend(seq[start:end])
@@ -359,11 +399,13 @@ class ModelRunner:
         max_top_k = max(top_k_list) if top_k_list and all(k > 0 for k in top_k_list) else None
         return temperatures, top_ks, top_ps, max_top_k
 
-    def _decode_graph(self, bs: int, table_width: int):
+    def _decode_graph(self, bs: int, table_width: int, *, draft=False):
         """选择可容纳本轮请求、页表和分段的预捕获图。未命中时不在请求路径捕获。"""
         bucket = next((n for n in self.graph_bs if n >= bs), None)
         if bucket is None or table_width > self.graph_vars["block_tables"].size(1):
             return None
+        if draft:
+            return self.draft_graphs.get(bucket)
         if self.int8_batch is None:
             return self.graphs.get(bucket)
         splits = self.int8_batch.num_splits
@@ -384,25 +426,46 @@ class ModelRunner:
         if graph is None:
             hidden_states = self.model(input_ids, positions)
         else:
-            graph_vars = self.graph_vars
-            graph_vars["input_ids"][:bs] = input_ids
-            graph_vars["positions"][:bs] = positions
-            graph_vars["slot_mapping"].fill_(-1)
-            graph_vars["slot_mapping"][:bs] = context.slot_mapping
-            if self.int8_batch is None:
-                graph_vars["context_lens"].zero_()
-                graph_vars["context_lens"][:bs] = context.context_lens
-            graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
-            graph.replay()
+            hidden_states = self.replay_decode(graph, input_ids, positions)
             if self.int8_batch is not None:
                 self.int8_graph_replays += 1
-            hidden_states = graph_vars["outputs"][:bs]
         return self.model.compute_logits(hidden_states) if do_sample else None
+
+    def replay_decode(self, graph, input_ids, positions, *, draft=False):
+        """两套图串行重放，共用输入缓冲。两个模型的隐藏层宽度可能不同。"""
+        bs = input_ids.size(0)
+        context = get_context()
+        buffers = self.graph_vars
+        buffers["input_ids"][:bs] = input_ids
+        buffers["positions"][:bs] = positions
+        buffers["slot_mapping"].fill_(-1)
+        buffers["slot_mapping"][:bs] = context.slot_mapping
+        if self.int8_batch is None:
+            buffers["context_lens"].zero_()
+            buffers["context_lens"][:bs] = context.context_lens
+        buffers["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
+        graph.replay()
+        if draft:
+            self.draft_graph_replays += 1
+            return buffers["draft_outputs"][:bs]
+        return buffers["outputs"][:bs]
 
     def run(self, seqs: list[Sequence], plan: StepPlan) -> list[SampleResult] | None:
         # 前向计算之前，完成 KV Cache 写时复制
         if plan.copy_tasks:
-            self.copy_blocks(plan.copy_tasks)
+            # 只有首次采样的 n 个分支会共享尾页，延迟模式下此时尚未写入草稿尾页。
+            self.copy_blocks(plan.copy_tasks, copy_draft=not plan.lazy_draft_prefill)
+
+        if plan.speculative_k:
+            return run_speculative(self, seqs, plan.speculative_k, plan.draft_chunks, plan.draft_starts)
+        if self.draft_model is not None and plan.prefill_tokens and not plan.lazy_draft_prefill:
+            # 同一批中的普通 Decode 可以暂缓补算，Prefill 必须写完两个池再发布前缀。
+            prefills = [s for s, item in zip(seqs, plan.items) if not item.is_decode]
+            try:
+                with torch.inference_mode():
+                    self.draft_model(*self.prepare_prefill(prefills))
+            finally:
+                reset_context()
 
         # 判断本轮是否包含 Prefill
         is_prefill = plan.prefill_tokens > 0
@@ -489,23 +552,33 @@ class ModelRunner:
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size, dtype=hf_config.dtype)
         self.graphs = {}
+        self.draft_graphs = {}
+        draft_outputs = None
+        if self.draft_model is not None:
+            draft = config.draft_hf_config
+            draft_outputs = torch.zeros(min(max_bs, MAX_DRAFT_BATCH), draft.hidden_size, dtype=draft.dtype)
         self.graph_pool = None
+
+        def capture(model, dest, bs):
+            graph = torch.cuda.CUDAGraph()
+            dest[:bs] = model(input_ids[:bs], positions[:bs])
+            with torch.cuda.graph(graph, self.graph_pool):
+                dest[:bs] = model(input_ids[:bs], positions[:bs])
+            if self.graph_pool is None:
+                self.graph_pool = graph.pool()
+            torch.cuda.synchronize()
+            return graph
 
         try:
             for bs, size in reversed(keys):
                 if self.int8_batch is not None:
                     # 捕获时只需合法的占位请求。重放前 prepare 会原地写入真实任务。
                     self.int8_batch.prepare(range(bs), [1] * bs, split_size=1, split_bucket=size)
-                graph = torch.cuda.CUDAGraph()
                 set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs],
                             block_tables=block_tables[:bs])
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
-                with torch.cuda.graph(graph, self.graph_pool):
-                    outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
-                if self.graph_pool is None:
-                    self.graph_pool = graph.pool()
-                self.graphs[bs if size is None else (bs, size)] = graph
-                torch.cuda.synchronize()
+                self.graphs[bs if size is None else (bs, size)] = capture(self.model, outputs, bs)
+                if draft_outputs is not None and bs <= MAX_DRAFT_BATCH:
+                    self.draft_graphs[bs] = capture(self.draft_model, draft_outputs, bs)
         finally:
             reset_context()
             if self.int8_batch is not None:
@@ -518,4 +591,5 @@ class ModelRunner:
             context_lens=context_lens,
             block_tables=block_tables,
             outputs=outputs,
+            draft_outputs=draft_outputs,
         )

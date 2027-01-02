@@ -75,6 +75,18 @@ extern "C" const char* launch_gemm(
                                        0, stream, args, nullptr));
 }
 
+extern "C" const char* launch_speculative_accept(
+    CUfunction fn, const long long* draft, const float* target_probs, const float* draft_probs,
+    const float* uniforms, int* accepted, int batch, int k, int vocab, CUstream stream
+) {
+    if (k < 1 || k > 32 || batch < 1) return "invalid speculative batch";
+    constexpr int warps = 4;
+    const int per_block = warps * (32 / k);
+    void* args[] = {&draft, &target_probs, &draft_probs, &uniforms, &accepted, &batch, &k, &vocab};
+    return driver_error(cuLaunchKernel(fn, (batch - 1) / per_block + 1, 1, 1,
+                                       32 * warps, 1, 1, 0, stream, args, nullptr));
+}
+
 // 每个 Block 处理一行，线程数与 linear_int8.cu 中的 THREADS 一致。
 extern "C" const char* launch_quantize_activation(
     CUfunction fn, const void* x, signed char* q, float* scales, int rows, int hidden_size, CUstream stream

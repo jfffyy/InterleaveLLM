@@ -34,6 +34,22 @@ class Sampler(nn.Module):
             # 同一行概率分布有放回地抽取多个首 token，无需复制词表大小的 logits。
             draws = torch.multinomial(logits.softmax(dim=-1), num_samples, replacement=True)
             return torch.where(temperatures[:, None] == 0, greedy_tokens[:, None], draws)
+        probs, logits_idx = self.filtered_probs(logits, top_ks, top_ps, max_top_k)
+        if num_samples > 1:
+            draws = torch.multinomial(probs, num_samples, replacement=True)
+            tokens = logits_idx.gather(dim=-1, index=draws)
+            return torch.where(temperatures[:, None] == 0, greedy_tokens[:, None], tokens)
+
+        sampled_idx = probs.div(
+            torch.empty_like(probs).exponential_(1).clamp_min_(1e-10)
+        ).argmax(dim=-1, keepdim=True)
+        sample_tokens = logits_idx.gather(dim=-1, index=sampled_idx).squeeze(dim=-1)
+
+        return torch.where(temperatures == 0, greedy_tokens, sample_tokens)
+
+    @staticmethod
+    def filtered_probs(logits, top_ks, top_ps, max_top_k):
+        """返回应用 top-k / top-p 后的概率和对应的原词表下标。"""
         vocab_size = logits.size(-1)
 
         if max_top_k is not None and max_top_k < vocab_size:
@@ -57,14 +73,4 @@ class Sampler(nn.Module):
             logits_sort = logits_sort.masked_fill(top_p_mask, -float("inf"))
 
         probs = torch.softmax(logits_sort, dim=-1)
-        if num_samples > 1:
-            draws = torch.multinomial(probs, num_samples, replacement=True)
-            tokens = logits_idx.gather(dim=-1, index=draws)
-            return torch.where(temperatures[:, None] == 0, greedy_tokens[:, None], tokens)
-
-        sampled_idx = probs.div(
-            torch.empty_like(probs).exponential_(1).clamp_min_(1e-10)
-        ).argmax(dim=-1, keepdim=True)
-        sample_tokens = logits_idx.gather(dim=-1, index=sampled_idx).squeeze(dim=-1)
-
-        return torch.where(temperatures == 0, greedy_tokens, sample_tokens)
+        return probs, logits_idx

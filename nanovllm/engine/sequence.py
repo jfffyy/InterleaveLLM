@@ -5,7 +5,7 @@ from itertools import count
 from nanovllm.sampling_params import SamplingParams
 
 
-# 按本轮请求顺序返回，未采样为 None，首次多候选采样返回一组 token。
+# 列表在首次多候选采样时表示不同分支，在投机验证时表示同一分支的连续输出。
 SampleResult = int | list[int] | None
 
 
@@ -29,6 +29,7 @@ class Sequence:
         self.num_tokens = len(self.token_ids)
         self.num_prompt_tokens = len(token_ids)
         self.num_cached_tokens = 0
+        self.draft_num_cached_tokens = 0
         self.num_scheduled_tokens = 0
         self.is_prefill = True
         self.block_table = []

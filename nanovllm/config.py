@@ -1,9 +1,9 @@
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 import torch
-from transformers import AutoConfig
+from transformers import AutoConfig, PretrainedConfig
 
 
 @dataclass(slots=True)
@@ -15,7 +15,7 @@ class Config:
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
     enforce_eager: bool = False
-    hf_config: AutoConfig | None = None
+    hf_config: PretrainedConfig | None = None
     eos: int = -1
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
@@ -40,8 +40,22 @@ class Config:
     ttft_target_ms: float = 120.0
     itl_target_ms: float = 40.0
     mixed_graph_bucket_size: int = 1  # 1 表示精确匹配
+    draft_model: str | None = None
+    speculative_k: int = 4
+    speculative_policy: Literal["fixed", "adaptive"] = "fixed"
+    lazy_draft_prefill: bool = False
+    draft_hf_config: PretrainedConfig | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
+        if type(self.lazy_draft_prefill) is not bool:
+            raise ValueError("lazy_draft_prefill 必须是布尔值")
+        if self.speculative_policy not in ("fixed", "adaptive"):
+            raise ValueError("speculative_policy 必须是 fixed 或 adaptive")
+        if type(self.speculative_k) is not int or not 0 <= self.speculative_k <= 32:
+            raise ValueError("speculative_k 必须是 0 到 32 的整数")
+        if self.draft_model is None or self.speculative_k == 0:
+            self.speculative_k = 0
+            self.draft_model = None
         if self.scheduling_policy not in ("static", "adaptive", "latency"):
             raise ValueError("未知的 scheduling_policy")
         if self.scheduling_policy != "static":
@@ -82,6 +96,19 @@ class Config:
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
         self.hf_config = AutoConfig.from_pretrained(self.model)
+        if self.draft_model is not None:
+            if not os.path.isdir(self.draft_model):
+                raise ValueError("draft_model 需要指向本地草稿模型目录")
+            draft = AutoConfig.from_pretrained(self.draft_model)
+            if (self.tensor_parallel_size != 1 or self.kv_cache_dtype != "auto"
+                    or self.linear_backend != "auto" or self.graph_policy != "off"
+                    or any(h.model_type != "qwen3" or h.dtype != torch.bfloat16
+                           for h in (self.hf_config, draft))):
+                raise ValueError("投机解码需要单卡 BF16 Qwen3、默认投影和 KV，且 graph_policy=off")
+            if self.hf_config.vocab_size != draft.vocab_size:
+                raise ValueError("草稿模型和目标模型的词表大小不同")
+            self.draft_hf_config = draft
+            self.max_model_len = min(self.max_model_len, draft.max_position_embeddings)
         if self.graph_policy != "off" and (
             self.hf_config.model_type != "qwen3" or self.hf_config.dtype != torch.bfloat16
         ):
