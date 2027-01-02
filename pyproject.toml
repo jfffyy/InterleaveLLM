@@ -21,6 +21,17 @@ dependencies = [
     "jinja2>=3.1,<4",
 ]
 
+[project.optional-dependencies]
+client = ["openai>=2,<3"]
+server = [
+    "fastapi>=0.118,<1",
+    "pydantic>=2,<3",
+    "anyio>=4,<5",
+    "uvicorn>=0.30,<1",
+    "tokenizers>=0.22.2",
+    "httpx>=0.27,<1",
+]
+
 [project.urls]
 Homepage = "https://github.com/jfffyy/InterleaveLLM"
 Benchmarks = "https://github.com/jfffyy/InterleaveLLM/blob/main/experiments/w8a8_dispatch/CROSS_MODEL.md"

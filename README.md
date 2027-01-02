@@ -4,7 +4,7 @@ InterleaveLLM 面向长提示词与短对话同时到达的场景。通过 **Pre
 
 围绕混合批次，引擎支持 **KV Cache 共享与写时复制、变长 CUDA Graph 分桶复用、W8A8 量化推理**。仓库提供 Qwen3 的调度对照、CUDA 算子实验和 ShareGPT 回放脚本。
 
-[快速开始](#quickstart) · [调度原理](docs/scheduling.md) · [性能实测](#results) · [代码导读](#code) · [来源与许可](#origin)
+[快速开始](#quickstart) · [HTTP 流式服务](#http) · [OpenAI SDK 调用](#openai) · [调度原理](docs/scheduling.md) · [性能实测](#results) · [代码导读](#code) · [来源与许可](#origin)
 
 ## 两个请求如何共享 512 个 token 的预算
 
@@ -75,6 +75,131 @@ python example.py --model-path "$MODEL" --max-tokens 32
 python bench_online.py --model-path "$MODEL" --cuda-graph --output .cache/default.json
 python bench_online.py --model-path "$MODEL" --cuda-graph --scheduling-policy latency --output .cache/latency.json
 ```
+
+### 在一个引擎上并发读取两条 token 流
+
+运行 `python example_async.py --model-path "$MODEL"`。示例先提交 A，收到第一个 token 后再提交 B。A 最多生成 64 个 token，B 最多生成 8 个，日志会显示两者交替输出以及各自的结束时间。
+
+```python
+import asyncio
+import os
+from nanovllm import AsyncLLM, SamplingParams
+
+async def read(engine, name, prompt):
+    params = SamplingParams(temperature=0, max_tokens=32)
+    async for event in engine.stream(prompt, params, request_id=name):
+        print(event.request_id, event.token_ids, event.finish_reason)
+
+async def main():
+    async with AsyncLLM(os.environ["MODEL"], decode_first=True, max_num_seqs=4,
+                        max_num_batched_tokens=512, max_model_len=1024) as engine:
+        await asyncio.gather(read(engine, "A", "Hello"), read(engine, "B", "你好"))
+
+asyncio.run(main())
+```
+
+一个工作线程负责加载和推进模型，事件循环负责分发结果。每条异步流支持 `n=1`，只返回本轮新增的 token ID，投机解码时可能一次返回多个。最后一个事件携带 `length`、`stop` 或 `cancelled`。提前退出时，在同一事件循环调用 `engine.cancel(request_id)` 或对流执行 `await stream.aclose()`。工作线程会在步骤之间释放 KV 引用。
+
+默认最多同时接收 256 条请求，每条流最多积压 32 个普通输出事件，可分别通过 `max_requests` 和 `queue_size` 调整。队列满时会取消该条流，消费者读完已排队的数据后收到 `BufferError`。同步批量接口 `LLM.generate()` 仍然可用。
+
+<a id="http"></a>
+### HTTP 流式服务
+
+在仓库根目录安装服务依赖并启动 [server.py](server.py)。一个进程持有一个常驻的 `AsyncLLM`，多个客户端共享调度器。默认使用本地回环地址，示例服务没有登录鉴权。
+
+```bash
+python -m pip install -e '.[server]'
+export MODEL="$HOME/models/Qwen3-0.6B"
+python -m uvicorn server:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+另开终端检查引擎状态并发送请求。`curl -N` 关闭客户端输出缓冲，便于观察首个事件到达的时间。
+
+```bash
+curl -sS http://127.0.0.1:8000/health
+curl -N http://127.0.0.1:8000/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"一月、二月、三月、四月、五月、","max_tokens":32,"temperature":0,"stream":true}'
+```
+
+`POST /generate` 直接续写原始文本 `prompt`。默认 `max_tokens=64`、`temperature=0`、`stream=false`。普通 JSON 响应包含 `request_id`、`text`、`token_ids`、`output_tokens` 和 `finish_reason`。服务默认使用 4096 个位置的上下文和 0.6 的显存利用率配置，后者可通过环境变量 `GPU_MEMORY_UTILIZATION` 调整。
+
+设置 `stream=true` 时，响应为 `text/event-stream`。每个事件的 `data` 是单行 JSON，包含与响应头 `X-Request-ID` 一致的请求 ID。
+
+| 事件 | 客户端处理方式 |
+|---|---|
+| `token` | 按 `index` 从 0 开始依次收集 `token_id` 并拼接 `text`。汉字和 Emoji 可能跨多个 token，暂时的空文本也要保留对应 ID。 |
+| `done` | 读取 `finish_reason` 和 `output_tokens` 后结束。特殊 token 计入输出数量，解码时跳过。 |
+| `error` | 读取 `code` 和 `message` 后结束。响应头发出后的错误通过这个事件报告，不再发送 `done`。 |
+
+<a id="openai"></a>
+#### 使用 OpenAI Python SDK 调用本地模型
+
+按上面的步骤启动服务。在客户端环境安装 SDK，运行 [example_openai.py](example_openai.py)。
+
+```bash
+python -m pip install -e '.[client]'
+python example_openai.py '请用一句话解释 KV Cache。'
+python example_openai.py '请用一句话解释 KV Cache。' --stream
+```
+
+客户端向本地地址发送请求，`api_key="local"` 只是占位字符串，无需真实密钥。可以从 `/v1/models` 读取模型名，默认取本地模型目录名，启动前设置 `SERVED_MODEL_NAME` 可以指定别名。
+
+```python
+from openai import OpenAI
+
+with OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local", max_retries=0) as client:
+    model = client.models.list().data[0].id
+    reply = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": "什么是连续批处理？"}],
+        temperature=0,
+        max_completion_tokens=128,
+    )
+    print(reply.choices[0].message.content)
+    print(reply.usage)
+```
+
+| 接口 | 支持范围 |
+|---|---|
+| `GET /v1/models` | 返回当前进程加载的一个模型 |
+| `POST /v1/chat/completions` | 按顺序传入多轮 `messages`，支持字符串内容和 `system`、`user`、`assistant` 角色。`developer` 映射到 `system`。工作线程应用模型的聊天模板，对 Qwen3 关闭思考模式 |
+| `POST /v1/completions` | 直接续写单个字符串 `prompt`，可用 `client.completions.create()` 调用 |
+
+两个生成接口共享 `/generate` 的队列、限流、超时和指标。默认 `temperature=0`、`top_p=1`、`max_tokens=64`。聊天请求可用 `max_completion_tokens` 指定长度，不能同时传两个长度参数。当前只支持 `n=1` 的纯文本生成，工具调用、多模态输入和未实现的参数会返回 400，模型名不匹配返回 404。
+
+使用 [Chat Completions 流式格式](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/) 时，设置 `stream=True`，依次读取 `chunk.choices[0].delta.content`。若设置 `stream_options={"include_usage": True}`，成功结束前会额外收到一个 `choices=[]` 的用量分片，随后服务发送 `data: [DONE]`。输入 token 数包含模板，输出 token 数包括模型实际生成的结束符。中途失败时，SDK 会抛出异常。
+
+#### 限流、排队和超时
+
+服务启动时读取下列环境变量。每个进程共享一个令牌桶，每接纳一个生成请求消耗一枚令牌。等待名额用完时直接拒绝新请求，不扣令牌。建议单卡启动一个进程。
+
+| 环境变量 | 默认值 | 作用 |
+|---|---:|---|
+| `LLM_MAX_ACTIVE_REQUESTS` | 8 | 同时占用生成名额的请求上限，单步调度仍最多处理 8 条序列 |
+| `LLM_MAX_WAITING_REQUESTS` | 64 | 进入引擎前最多允许多少条请求排队，设为 0 可关闭排队 |
+| `LLM_RATE_LIMIT_RPS` | 10 | 每秒补充的令牌数，设为 0 可关闭限流 |
+| `LLM_RATE_LIMIT_BURST` | 20 | 令牌桶容量，启动时为满桶 |
+| `LLM_QUEUE_TIMEOUT_S` | 10 | 等待生成名额的最长秒数 |
+| `LLM_FIRST_TOKEN_TIMEOUT_S` | 30 | 获得名额后，等待引擎输出第一个 token 的最长秒数 |
+| `LLM_REQUEST_TIMEOUT_S` | 120 | 请求体验证通过后，排队、生成和发送响应共用的总时限（秒） |
+
+请求体中可加 `"timeout_ms": 5000` 把本次总时限缩短到 5 秒。各时限以最先到期的为准。超时或客户端断开时，服务归还名额并关闭生成流，工作线程在推理步骤之间释放该请求持有的 KV 引用。
+
+发送响应头前，参数或长度错误返回 422，引擎不可用返回 503。队满（`overloaded`）或限流（`rate_limited`）返回 429，客户端可按 `Retry-After` 指定的秒数等待后重试。排队、首 token 和总时限超时均返回 504，错误码分别为 `queue_timeout`、`first_token_timeout` 和 `request_timeout`。已开始的 SSE 流通过 `error` 事件报告超时。
+
+#### 在线指标
+
+```bash
+curl -sS http://127.0.0.1:8000/metrics | python -m json.tool
+```
+
+- `active` 和 `waiting` 是 HTTP 层占用的生成和等待名额。`engine.running`、`engine.waiting`、`engine.kv_blocks_used` 和 `engine.kv_blocks_free` 来自工作线程最近一次完成的调度快照。
+- 成功开始生成后，响应头 `Server-Timing` 用毫秒报告本次请求的 `queue`（等待名额）和 `engine`（获得名额至首个 token，包括分词与引擎调度）。两者相加是服务端的首 token 耗时。
+- `requests_total` 统计通过请求体和模型名校验的生成请求，`outcomes` 按完成、拒绝、超时和断开等结果计数。`throughput_tok_s` 用服务端读取的输出 token 总数除以服务运行秒数，计入中断前的输出和空闲时间。
+- `latency_ms` 对每项指标保留最近 1024 个成功样本，返回 P50、P95、P99。排队时长看 `queue`，首个和最后一个 token 到达服务端的耗时看 `ttft` 和 `e2e`，两者都包含排队时间。后续每个 token 的平均耗时为 `tpot = (e2e - ttft) / (输出 token 数 - 1)`，只有一个 token 的请求跳过该项。
+
+运行 `python -m unittest discover -s tests -p test_server.py` 可在不加载权重的情况下验证服务行为。
 
 ### 试用双模型投机解码
 
@@ -163,6 +288,7 @@ finally:
 
 | 关注点 | 实现入口 | 设计与验证 |
 |---|---|---|
+| 在线服务 | [HTTP 接口](server.py) · [OpenAI 格式](nanovllm/openai_api.py) · [请求限制与指标](nanovllm/serving.py) · [AsyncLLM](nanovllm/async_llm.py) | [流式生成、限流和超时配置](#http) |
 | 请求调度 | [Scheduler](nanovllm/engine/scheduler.py) · [ModelRunner](nanovllm/engine/model_runner.py) | [按 token 预算生成 StepPlan，只对需要输出的行采样](docs/scheduling.md) |
 | 前缀复用 | [BlockManager](nanovllm/engine/block_manager.py) · [KV 复制](nanovllm/kernels/kv_copy.py) | [同批前缀共享、多候选写时复制和 INT8 Split-KV](docs/kv-cache.md) |
 | CUDA Graph | [图管理](nanovllm/engine/graph_manager.py) · [历史选图](nanovllm/engine/graph_history.py) | [按显存预算选图](experiments/w8a8_dispatch/V24.md) · [变长输入分桶](experiments/w8a8_dispatch/V29.md) |
