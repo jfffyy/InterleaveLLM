@@ -76,6 +76,59 @@ python bench_online.py --model-path "$MODEL" --cuda-graph --output .cache/defaul
 python bench_online.py --model-path "$MODEL" --cuda-graph --scheduling-policy latency --output .cache/latency.json
 ```
 
+### 试用双模型投机解码
+
+准备两套词表和 token ID 映射相同的本地 BF16 Qwen3 权重。在单卡上运行，使用默认的投影层、KV 精度和 `graph_policy="off"`。
+
+```bash
+export TARGET="$HOME/models/Qwen3-1.7B"
+export DRAFT="$HOME/models/Qwen3-0.6B"
+python example.py --model-path "$TARGET" --draft-model "$DRAFT" --speculative-k 4 --temperature 0 --max-tokens 32
+```
+
+也可以在 Python 中使用 `LLM(target_path, draft_model=draft_path, speculative_k=4, enforce_eager=True)`。省略草稿模型或设 `speculative_k=0` 即可关闭。两个模型各有一份 KV 缓存，共用块编号。纯 Decode 时，草稿模型最多连续提出 4 个 token，目标模型一次验证整段。遇到首个拒绝就输出已接受的前缀和一个修正 token，全部接受则多输出一个奖励 token。混合批次或额外 KV 空间不足时走普通 Decode。
+
+用同一组输入比较吞吐量，建议先检查输出是否一致。速度取决于草稿模型开销和接受长度。
+
+```bash
+python bench_online.py --model-path "$TARGET" --gpu-memory-utilization 0.8 --simultaneous --output .cache/target.json
+python bench_online.py --model-path "$TARGET" --gpu-memory-utilization 0.8 --simultaneous --draft-model "$DRAFT" --speculative-k 4 --output .cache/speculative.json
+python bench_online.py --model-path "$TARGET" --gpu-memory-utilization 0.8 --simultaneous --draft-model "$DRAFT" --speculative-k 4 --speculative-policy adaptive --output .cache/adaptive.json
+```
+
+默认策略是 `fixed`。设置 `speculative_policy="adaptive"` 后，`speculative_k` 是候选数上限。控制器按当前纯 Decode 批大小向上取整到 2 的幂，分别学习各桶的耗时。比如 3 条和 4 条请求共用一份历史，剩下 2 条时改用另一个桶。
+
+每个桶先跑 3 轮普通 Decode，再从 K=2 开始探测（受上限约束）。跳过首轮补算开销后，用平滑系数为 0.2 的移动平均估算收益。估算加速比为 `(1 + 每行平均额外输出数) × 普通整批耗时 / 投机整批耗时`。达到 1.05 倍时启用，低于 0.95 倍且没有更好选择时回到普通 Decode，冷却 10 轮再探测。启用期间每 20 轮尝试一次样本不足的 K，切换要求预计收益比当前值再高 5% 以上。
+
+用 `llm.speculative_stats` 查看各桶的状态和推荐值 `current_k`。`by_k` 按实际执行值统计，剩余长度、预算和可用 KV 页都会影响本轮的 K。`steps` 包含探测预热，`samples` 只计参与估算的轮次，样本不足时 `speedup` 记为 0。`bench_online.py` 的 `speculative_history` 包含预热阶段。比较端到端吞吐时请单独跑一组只加载目标模型的基线。
+
+#### 延迟草稿 Prefill
+
+默认两个模型都在 Prefill 期间生成 KV。加 `--lazy-draft-prefill` 或在 Python 中设置 `lazy_draft_prefill=True` 后，首次交付 token 只需要目标模型。只有真正执行 K>0 的验证轮次才会让草稿模型补齐缺失的历史。固定 K 和自适应 K 都可使用这个选项。
+
+```bash
+python bench_online.py --model-path "$TARGET" --gpu-memory-utilization 0.8 --simultaneous --draft-model "$DRAFT" --speculative-k 4 --speculative-policy adaptive --lazy-draft-prefill --output .cache/lazy.json
+```
+
+例如，输入 100 个 token，首次采样后又走了 3 轮普通 Decode。此时目标模型已经缓存 103 个 token。若下一轮开始投机，草稿模型会补齐这 103 个历史位置，并用最新输入生成首个候选。若请求提前结束，草稿模型就省掉了这部分工作。两套权重和 KV 池仍常驻显存。
+
+完整的物理页单独记录草稿 KV 的就绪状态。同批共享页只补算一次，私有尾部尽量合入首个候选的前向。单次补算前向受 `max_num_batched_tokens` 限制，长输入可能在同一个调度步骤内执行多次前向，因此首个投机步骤的等待时间可能增加。
+
+`llm.scheduler_stats` 的 `draft_prefill_tokens` 统计立即计算的输入量，`draft_deferred_tokens` 统计推迟的输入量，`draft_backfill_tokens` 统计投机时实际补算的历史量，包含普通 Decode 积累的输入和上轮全接受时落后的一个位置。推迟的输入可能稍后补算，不能直接把推迟量当作节省量。
+
+`scheduler_stats` 中的 `speculative_steps` 统计投机轮数，`speculative_rows` 累加每轮参与验证的请求数，`draft_tokens` 统计全部候选，`speculative_outputs` 统计投机轮次实际输出的 token，包含修正和奖励。一次交付的多个 token 共用时间戳，组内 ITL 为 0。
+
+用下面的命令定位时间开销。脚本用相同短输入测量单请求和 4 请求并发，先跑不加载草稿模型的基线，再测试每种候选数。每条请求贪心生成 32 个 token，忽略 EOS，逐个核对输出。此时每个参与验证的请求每轮恰好获得一个修正或奖励 token，候选接受率为 `(speculative_outputs - speculative_rows) / draft_tokens`。
+
+```bash
+python bench_speculative.py --model-path "$TARGET" --draft-model "$DRAFT" --ks 1 2 4 --output .cache/spec-profile.json
+python bench_speculative.py --model-path "$TARGET" --draft-model "$DRAFT" --ks 1 2 4 --cuda-graph --output .cache/spec-graph.json
+```
+
+默认预热 2 次，取 3 次端到端耗时的中位数计算吞吐。另跑一轮用 CUDA Event 记录每个投机步骤中的准备、草稿首步（含补算）、草稿其余步骤合计、目标模型前向和验证采样。事件间隔包含 GPU 等待 CPU 提交任务的空闲时间。草稿占比仅以这五段为分母，不含 Prefill、普通 Decode、结果回传和调度器更新。
+
+加 `--cuda-graph` 后，单模型基线和双模型的普通 Decode 都会重放图，草稿模型也会按批大小重放自己的图。上一轮全接受时，草稿模型先补算缺失位置，其余请求跳过写入。若有请求需要处理超过 2 个输入 token，首步走变长 Prefill，后续草稿步仍可重放。目标模型的整段验证仍走 Eager。对应的 Python 参数是 `enforce_eager=False`，在 `example.py` 中用 `--no-enforce-eager`。
+
 ### 在 Python 中启用 W8A8 和混合图
 
 为兼容已有脚本，InterleaveLLM 保留 `nanovllm` 作为 Python 导入名。
